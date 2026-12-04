@@ -10,10 +10,12 @@
 #include <QColor>
 #include <QDateTime>
 #include <QFont>
+#include <QGestureEvent>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPinchGesture>
 #include <QPen>
 #include <QPolygonF>
 #include <QSettings>
@@ -134,6 +136,8 @@ WaveView::WaveView(QWidget *parent)
 {
     setMouseTracking(true);
     setCursor(Qt::CrossCursor);
+    setAttribute(Qt::WA_AcceptTouchEvents);
+    grabGesture(Qt::PinchGesture);
 
     // Trace rendering: sin(x)/x reconstruction by default (what the scope
     // itself shows), plain polyline as an option; phosphor-style intensity
@@ -1228,6 +1232,44 @@ void WaveView::paintEvent(QPaintEvent *event)
         m_paints = 0;
         m_statClock.restart();
     }
+}
+
+bool WaveView::event(QEvent *event)
+{
+    if (event->type() == QEvent::Gesture) {
+        auto *gestures = static_cast<QGestureEvent *>(event);
+        auto *pinch = static_cast<QPinchGesture *>(gestures->gesture(Qt::PinchGesture));
+        if (pinch) {
+            if (pinch->state() == Qt::GestureStarted)
+                m_pinchAcc = 0.0;
+            if (pinch->state() == Qt::GestureUpdated && m_have && m_span > 0.0) {
+                const double change = pinch->lastScaleFactor();
+                if (change > 0.0 && std::isfinite(change)) {
+                    // Convert the multiplicative pinch travel into the same
+                    // 1-2-5 timebase steps as the wheel. Accumulate small
+                    // touch updates and rate-limit device round trips.
+                    m_pinchAcc += std::log(change);
+                    constexpr double threshold = 0.20; // about a 22% pinch
+                    if (std::abs(m_pinchAcc) >= threshold
+                        && (!m_wheelStep.isValid() || m_wheelStep.elapsed() >= 150)) {
+                        const int dir = m_pinchAcc < 0.0 ? +1 : -1;
+                        m_pinchAcc += dir * threshold;
+                        m_wheelStep.restart();
+                        const Grid g = grid();
+                        const double frac = g.w > 0
+                            ? qBound(0.0, (pinch->centerPoint().x() - g.x) / g.w, 1.0)
+                            : 0.5;
+                        zoomAt(dir, frac);
+                    }
+                }
+            }
+            if (pinch->state() == Qt::GestureFinished || pinch->state() == Qt::GestureCanceled)
+                m_pinchAcc = 0.0;
+            gestures->accept(pinch);
+            return true;
+        }
+    }
+    return QWidget::event(event);
 }
 
 void WaveView::wheelEvent(QWheelEvent *event)

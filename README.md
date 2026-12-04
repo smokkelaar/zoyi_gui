@@ -51,6 +51,9 @@ round trips per frame.
 Keyboard: Space starts or stops, A arms a single capture, C centres the
 trigger point.
 
+On a touchscreen, pinch in or out on the live waveform to change the
+horizontal timebase, anchored around the midpoint between your fingers.
+
 ## Requirements
 
 - A ZOYI ZT703S or ZT706S with OpenOSC firmware, version 0.21.9 or later

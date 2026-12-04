@@ -36,7 +36,7 @@ class QPainter;
 // through the record (viewShiftRequested: only WAV:STAR/STOP move, the
 // trigger stays put). Frames then confirm the window; a
 // 1.5 s preview lock stops in-flight old frames from snapping the view
-// back. While stopped, wheel and drag
+// back. While stopped, wheel, pinch and drag
 // zoom/pan freely inside the stored record and each change re-fetches
 // real samples (WAV:STAR/STOP, POIN 0 when it fits).
 class WaveView : public QWidget {
@@ -109,6 +109,7 @@ signals:
     void renderSincChanged(bool on);      // Sinc vs Line: the pump aligns on that curve
 
 protected:
+    bool event(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -201,6 +202,7 @@ private:
     QElapsedTimer m_devLockSince;
     double m_wheelAcc = 0.0;    // wheel/trackpad travel not yet turned into a step
     QElapsedTimer m_wheelStep;  // time since the last wheel zoom step
+    double m_pinchAcc = 0.0;    // log scale travel not yet turned into a zoom step
     QElapsedTimer m_holdClock; // valid while unsettled frames are held
     // Render stats (paint-time + f/s readout).
     QElapsedTimer m_statClock;

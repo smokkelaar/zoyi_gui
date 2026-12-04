@@ -18,6 +18,7 @@ class WaveView;
 class ControlDock;
 class HorizBar;
 struct DeviceCaps;
+struct WaveFrame;
 
 // Main window: link toolbar (port picker, connect, status chip, IDN),
 // central waveform view (frame pump + plot), and a bottom SCPI console
@@ -115,11 +116,17 @@ private:
     bool m_userClose = false;  // Disconnect pressed: no auto reconnect
     QString m_lastPort;        // port of the last good link
     void saveScreenshot(const QByteArray &bmp);
+    void handlePlcRecord(const WaveFrame &rec);
     // CSV save of the shown frame (whole = false) or the whole record.
     void saveCsv(bool whole);
     // Device info dialog (IDN, PERF, MEM, BOOT, STAL, clock).
     void showDeviceInfo();
     class QDialog *m_info = nullptr;
+    class QDockWidget *m_plcDock = nullptr;
+    class QCheckBox *m_plcNext = nullptr;
+    class QPlainTextEdit *m_plcLog = nullptr;
+    class QProcess *m_plcProcess = nullptr;
+    QString m_plcCapturePath;
     QList<QLabel *> m_infoVals;
     // 5/6: meter mode (SYST:MODE?) picks the page: scope, DMM or generator.
     void setMeterMode(const QString &mode);

@@ -19,6 +19,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDataStream>
 #include <QDialog>
 #include <QDir>
 #include <QDockWidget>
@@ -29,6 +30,7 @@
 #include <QSettings>
 #include <QStackedWidget>
 #include <QTextStream>
+#include <QTextCursor>
 #include <QGuiApplication>
 #include <QImage>
 #include <QKeySequence>
@@ -41,6 +43,7 @@
 #include <QLineEdit>
 #include <QMetaType>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -133,6 +136,11 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         m_saveMenu->addAction(tr("Shown frame (CSV)..."), this, [this] { saveCsv(false); });
         m_saveMenu->addAction(tr("Whole record (CSV)..."), this, [this] { saveCsv(true); });
         m_deviceAct = menu->addAction(tr("Device..."), this, &MainWindow::showDeviceInfo);
+        auto *plcAct = menu->addAction(tr("PLC / HPGP decoder (experimental)..."));
+        connect(plcAct, &QAction::triggered, this, [this] {
+            m_plcDock->show();
+            m_plcDock->raise();
+        });
         m_calAct = menu->addAction(tr("Scope calibration guide..."), this, [this] {
             m_cal->show();
             m_cal->raise();
@@ -284,6 +292,47 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_analysisDock->setWidget(m_analysis);
     addDockWidget(Qt::RightDockWidgetArea, m_analysisDock);
     m_analysisDock->hide();
+    m_plcDock = new QDockWidget(tr("PLC / HPGP decoder (experimental)"), this);
+    m_plcDock->setObjectName(QStringLiteral("plcPocDock"));
+    m_plcDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea
+                               | Qt::BottomDockWidgetArea);
+    auto *plcBody = new QWidget(m_plcDock);
+    auto *plcLayout = new QVBoxLayout(plcBody);
+    plcLayout->setContentsMargins(8, 8, 8, 8);
+    auto *plcHelp = new QLabel(
+        tr("One-shot proof of concept: arm this, acquire a full-rate capture, then stop the scope. "
+           "The PC will try the HPGP PHY decoder on CH1. Use AC coupling and the high-speed "
+           "sample profile. This does not decode CP PWM or guarantee complete ISO 15118 messages."),
+        plcBody);
+    plcHelp->setWordWrap(true);
+    plcLayout->addWidget(plcHelp);
+    m_plcNext = new QCheckBox(tr("Decode next stopped raw capture (CH1)"), plcBody);
+    plcLayout->addWidget(m_plcNext);
+    m_plcLog = new QPlainTextEdit(plcBody);
+    m_plcLog->setReadOnly(true);
+    m_plcLog->setMaximumBlockCount(1000);
+    plcLayout->addWidget(m_plcLog, 1);
+    m_plcDock->setWidget(plcBody);
+    addDockWidget(Qt::RightDockWidgetArea, m_plcDock);
+    m_plcDock->hide();
+    m_plcProcess = new QProcess(this);
+    m_plcProcess->setProcessChannelMode(QProcess::MergedChannels);
+    connect(m_plcProcess, &QProcess::readyRead, this, [this] {
+        const QString out = QString::fromLocal8Bit(m_plcProcess->readAll());
+        if (!out.isEmpty()) {
+            m_plcLog->moveCursor(QTextCursor::End);
+            m_plcLog->insertPlainText(out);
+            m_plcLog->ensureCursorVisible();
+        }
+    });
+    connect(m_plcProcess,
+            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this](int code, QProcess::ExitStatus) {
+                m_plcLog->appendPlainText(tr("Decoder exited (%1). Capture: %2")
+                                              .arg(code)
+                                              .arg(m_plcCapturePath));
+                m_plcCapturePath.clear();
+            });
     connect(m_analysis, &AnalysisPanel::wantRequest, this, &MainWindow::wantLatestRequest);
     connect(m_analysis, &AnalysisPanel::wantSet, this, &MainWindow::wantSet);
     connect(m_analysisAct, &QAction::toggled, m_analysisDock, &QDockWidget::setVisible);
@@ -403,6 +452,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     // Frames and console notes cross back to the UI thread (queued).
     connect(m_pump, &FramePump::frame, m_view, &WaveView::setFrame);
     connect(m_pump, &FramePump::record, m_view, &WaveView::setRecord);
+    connect(m_pump, &FramePump::record, this, &MainWindow::handlePlcRecord);
     connect(m_pump, &FramePump::frame, m_meas, &MeasBar::setFrame);
     connect(m_pump, &FramePump::measReady, m_meas, &MeasBar::setFirmwareMeas);
     connect(m_pump, &FramePump::status, this, &MainWindow::onAcqStatus);
@@ -1309,6 +1359,72 @@ void MainWindow::saveCsv(bool whole)
     }
     out.flush();
     statusBar()->showMessage(tr("Saved %1 rows to %2").arg(rows).arg(path), 8000);
+}
+
+void MainWindow::handlePlcRecord(const WaveFrame &rec)
+{
+    if (!m_plcNext || !m_plcNext->isChecked() || rec.running || !rec.full)
+        return;
+    m_plcNext->setChecked(false);
+    const ChannelFrame &ch = rec.ch[0];
+    if (!ch.valid || ch.v.isEmpty() || ch.isPeak() || ch.xinc <= 0.0) {
+        m_plcLog->appendPlainText(tr("Capture skipped: CH1 is not a full raw record. "
+                                     "Check that the scope is stopped and the channel is enabled."));
+        return;
+    }
+    if (m_plcProcess->state() != QProcess::NotRunning) {
+        m_plcLog->appendPlainText(tr("Decoder is still processing the previous capture."));
+        return;
+    }
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString script = QDir(appDir).filePath(QStringLiteral("plc_poc/decode_capture.py"));
+    const QString decoder = QDir(appDir).filePath(QStringLiteral("plc_poc/hpgp-emis-rx"));
+    if (!QFileInfo::exists(script) || !QFileInfo::exists(decoder)) {
+        m_plcLog->appendPlainText(tr("Decoder files missing beside zoyi_gui.exe: plc_poc."));
+        return;
+    }
+
+    const QString captureDir = QDir(QStandardPaths::writableLocation(
+        QStandardPaths::DocumentsLocation)).filePath(QStringLiteral("Zoyi PLC PoC captures"));
+    if (!QDir().mkpath(captureDir)) {
+        m_plcLog->appendPlainText(tr("Could not create capture folder: %1").arg(captureDir));
+        return;
+    }
+    const QString capture = QDir(captureDir).filePath(
+        QStringLiteral("scope_%1.f32")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"))));
+    QFile file(capture);
+    if (!file.open(QIODevice::WriteOnly)) {
+        m_plcLog->appendPlainText(tr("Could not write capture: %1").arg(capture));
+        return;
+    }
+    QDataStream stream(&file);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+    for (float v : ch.v)
+        stream << v;
+    file.close();
+    if (stream.status() != QDataStream::Ok) {
+        m_plcLog->appendPlainText(tr("Could not save all capture samples."));
+        return;
+    }
+
+    m_plcLog->appendPlainText(tr("Saved %1 CH1 points at %2 MSa/s. Starting PC-side PHY decode…")
+                                  .arg(ch.v.size())
+                                  .arg(1.0 / ch.xinc / 1e6, 0, 'f', 1));
+    m_plcCapturePath = capture;
+    m_plcProcess->setProgram(QStringLiteral("python"));
+    m_plcProcess->setArguments({script, QStringLiteral("--input"), capture,
+                                QStringLiteral("--sample-rate"),
+                                QString::number(1.0 / ch.xinc, 'g', 12),
+                                QStringLiteral("--decoder-dir"), decoder});
+    m_plcProcess->start();
+    if (!m_plcProcess->waitForStarted(1500)) {
+        m_plcLog->appendPlainText(tr("Could not start Python. Install Python 3 and NumPy/SciPy, "
+                                     "then check that 'python' is on PATH."));
+        m_plcCapturePath.clear();
+    }
 }
 
 void MainWindow::showDeviceInfo()
