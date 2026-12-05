@@ -1,5 +1,12 @@
 # ZOYI ZT703S / ZT706S desktop app
 
+This fork adds experimental PLC recording and Beacon decoding. See
+[the tested capture workflow](plc_poc/PLC-EXPERIMENT.txt) and
+[decoder setup and validation](plc_poc/DECODER.txt). Complete Beacon fields
+are shown only after both header CRC24 and payload CRC32 pass. ISO 15118
+application messages are not decoded. For automatic sessions, package
+`packaging/START-PLC-OPNAME.cmd` beside the executable and `plc_poc` directory.
+
 A desktop front end for the ZOYI ZT703S and ZT706S scopemeters running
 [OpenOSC](https://github.com/bve/OpenOSC) firmware. It talks to the meter over
 USB using OpenOSC's SCPI commands and gives you a big, live oscilloscope view

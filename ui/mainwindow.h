@@ -2,6 +2,7 @@
 
 #include <QElapsedTimer>
 #include <QMainWindow>
+#include <QStringList>
 
 #include "core/mcpserver.h"
 
@@ -10,6 +11,7 @@ class QPushButton;
 class QPlainTextEdit;
 class QLineEdit;
 class QLabel;
+class QJsonObject;
 class QThread;
 class QTimer;
 class ScpiClient;
@@ -117,16 +119,34 @@ private:
     QString m_lastPort;        // port of the last good link
     void saveScreenshot(const QByteArray &bmp);
     void handlePlcRecord(const WaveFrame &rec);
+    void startNextPlcDecode();
+    void updatePlcStatus();
+    QString plcCaptureDirectory() const;
     // CSV save of the shown frame (whole = false) or the whole record.
     void saveCsv(bool whole);
     // Device info dialog (IDN, PERF, MEM, BOOT, STAL, clock).
     void showDeviceInfo();
     class QDialog *m_info = nullptr;
     class QDockWidget *m_plcDock = nullptr;
+    QComboBox *m_plcChannel = nullptr;
+    class QCheckBox *m_plcHighpass = nullptr;
+    class QCheckBox *m_plcBeacon = nullptr;
     class QCheckBox *m_plcNext = nullptr;
+    class QCheckBox *m_plcContinuous = nullptr;
+    QLabel *m_plcStatus = nullptr;
+    QTimer *m_plcDeadline = nullptr;
     class QPlainTextEdit *m_plcLog = nullptr;
     class QProcess *m_plcProcess = nullptr;
     QString m_plcCapturePath;
+    QByteArray m_plcDecoderOutput;
+    bool m_plcBeaconRunning = false;
+    struct PlcCapture { QString path; double sampleRate; int channel; int highpassHz; QString decoderScript; };
+    static QStringList plcDecodeArguments(const PlcCapture &capture, const QString &appDir);
+    static QString plcOutcomeText(const QJsonObject &result);
+    QList<PlcCapture> m_plcPending;
+    int m_plcLastSequence[2] = {-1, -1};
+    int m_plcSaved = 0;
+    int m_plcDeferred = 0;
     QList<QLabel *> m_infoVals;
     // 5/6: meter mode (SYST:MODE?) picks the page: scope, DMM or generator.
     void setMeterMode(const QString &mode);

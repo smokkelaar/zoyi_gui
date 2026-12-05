@@ -1,0 +1,97 @@
+PLC PHY header decoder
+
+Setup (Python 3.12 used during validation):
+  python -m pip install -r plc_poc/requirements.txt
+  git clone https://gitlab.com/rbaker/hpgp-emis-rx.git ../hpgp-emis-rx
+
+The upstream checkout used here is commit:
+  bb808003ed110eb63ddc5a9695dd117604ff811f
+Use that commit to reproduce the reference validation.
+
+Run against a saved scope capture:
+  python plc_poc/decode_capture.py --input capture.f32 --sample-rate 100000000 --decoder-dir ../hpgp-emis-rx --json-output capture.decode.json
+
+The rate must be the actual rate from that capture's metadata. Do not assume
+that the scope's advertised maximum is the rate used by the current record.
+Float32 input is little-endian real voltage samples; .dat defaults to complex64.
+CSV needs time_s (or time1_s/time2_s) and ch1_V/ch2_V columns with uniform timing.
+
+For a raw CP waveform, optionally add --highpass-hz 1800000. This applies a
+4th-order zero-phase Butterworth filter to a derived copy before resampling.
+The original recording remains untouched, and filter parameters are saved in
+JSON preprocessing. Default 0 leaves filtering disabled. It suppresses the CP
+fundamental; CP switching edges still contain broadband energy and may trigger
+false candidates. A CRC is required before reporting a header.
+
+--json emits exactly one JSON object on stdout. --json-output writes the same
+object to a sidecar without changing the normal human-readable stdout.
+
+Exit codes:
+  0: valid_header; frame-control CRC verified.
+  1: no_valid_header; preamble/header decode or CRC rejected.
+  2: invalid_input or error; input, dependency or receiver failure.
+
+JSON schema_version=1 includes:
+  status, input, input_sha256, sample_rate_hz, samples, duration_ms,
+  decoder_rate_hz, decoder_samples, decode_seconds,
+  header_crc_ok, header, error, diagnostics,
+  payload_decoded=false, iso15118_decoded=false.
+
+header is null unless the CRC passed. A valid header includes delimiter_type,
+type_name, snid_hex, fields, frame_control_bits (128 bits), and fec_iterations.
+Byte-valued fields are encoded as hexadecimal strings. Their interpretation
+depends on the delimiter type. Failed decodes never expose candidate fields
+as successfully decoded messages.
+
+The adapter stops before payload processing. It never invokes the upstream
+MAC receiver or key-recovery functions. A valid PHY header is not a decoded
+SLAC/ISO 15118 payload and does not prove that the entire packet was captured.
+
+Two corrections compared with the earlier PoC:
+  - Upstream averages carrier phase/frequency correction with a prior packet.
+    Independent one-shot captures have no valid prior estimate. This adapter
+    uses the full estimate measured from each capture's own preamble.
+    The EV reference fails CRC with the former initialization and validates
+    with this correction.
+  - The earlier wrapper returned success even on a failed header CRC and
+    could enter upstream payload decoding. This adapter explicitly checks
+    the CRC, returns a nonzero status on failure, and stops at the header.
+
+Validation:
+  python plc_poc/test_decode_capture.py --decoder-dir ../hpgp-emis-rx --report build/plc-decoder-validation.json
+
+The tests use the upstream EV SLAC and HPAV beacon recordings, the real part
+of the EV recording, a simulated 280 MSa/s resampling round trip, three seeded
+noise records, a damaged header, silence, a truncated capture and a nonfinite
+sample rate. Each subprocess has a 30-second timeout. The simulated 280 MSa/s
+case validates resampling software only; it is not evidence from Zoyi hardware.
+
+Reception calls can be slow, especially the first Python/SciPy startup and
+FEC retries. Capture to files first and process a bounded queue. If invoking
+the CLI from another program, enforce a subprocess timeout (45 seconds in
+the GUI) and keep the original capture on failures/timeouts for inspection.
+
+Batch processing of saved GUI or collector captures:
+  python plc_poc/batch_decode.py CAPTURE_DIRECTORY --decoder-dir ../hpgp-emis-rx --output batch-report.json
+
+Multiple files/directories may be supplied. Directory discovery is not recursive,
+so derived low-plateau files in an analysis folder are not double-counted.
+Collector metadata uses capture.json; GUI metadata uses capture.f32.json.
+Sample rate is read from metadata; --sample-rate is an explicit fallback only.
+File length and stored SHA256 (when available) must agree with the metadata.
+The default high-pass cutoff is 1.8 MHz; --highpass-hz 0 disables it.
+
+The persistent worker reuses Python imports. --max-files defaults to 500 and
+--max-seconds to 60; a supervisor kills an overrun worker and retains the last
+atomic report with complete=false and watchdog_timeout=true (exit124).
+Batch exit0 means the batch finished, not that every file decoded successfully.
+Inspect summary.valid_headers, counts_by_type and per-capture status.
+
+The summary reports independent raw captures and valid header types/SNIDs.
+PC receipt timestamps and scope capture metadata are kept with every result;
+header beacon timestamps remain in header.fields.bts. Rates based on PC receipt
+span are labeled as such. They do not prove continuous RF observation or prove
+that all transmitted messages were received.
+
+Metadata/watchdog tests:
+  python plc_poc/test_batch_decode.py

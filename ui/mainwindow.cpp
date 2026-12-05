@@ -25,6 +25,12 @@
 #include <QDockWidget>
 #include <QFile>
 #include <QFileDialog>
+#include <QSaveFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QUuid>
 #include <QFormLayout>
 #include <QMenu>
 #include <QSettings>
@@ -300,14 +306,52 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     auto *plcLayout = new QVBoxLayout(plcBody);
     plcLayout->setContentsMargins(8, 8, 8, 8);
     auto *plcHelp = new QLabel(
-        tr("One-shot proof of concept: arm this, acquire a full-rate capture, then stop the scope. "
-           "The PC will try the HPGP PHY decoder on CH1. Use AC coupling and the high-speed "
-           "sample profile. This does not decode CP PWM or guarantee complete ISO 15118 messages."),
+        tr("Save full-rate captures from the selected physical input after the scope stops. Arm the scope manually for each capture; "
+           "this panel does not rearm it. The PC checks HPGP PHY headers and optionally complete Beacon payloads (CRC32), not ISO 15118 application messages. "
+           "Use a suitable CP/PLC measurement coupling: AC coupling alone does not remove CP PWM. "
+           "Close this app before using the separate USB capture-session tool."),
         plcBody);
     plcHelp->setWordWrap(true);
     plcLayout->addWidget(plcHelp);
-    m_plcNext = new QCheckBox(tr("Decode next stopped raw capture (CH1)"), plcBody);
+    auto *plcChannelRow = new QHBoxLayout;
+    plcChannelRow->addWidget(new QLabel(tr("Physical input:"), plcBody));
+    m_plcChannel = new QComboBox(plcBody);
+    m_plcChannel->addItem(QStringLiteral("CH1"), 0);
+    m_plcChannel->addItem(QStringLiteral("CH2"), 1);
+    m_plcChannel->setCurrentIndex(qBound(0, QSettings().value(QStringLiteral("plc/channel"), 1).toInt(), 1));
+    plcChannelRow->addWidget(m_plcChannel);
+    plcLayout->addLayout(plcChannelRow);
+    connect(m_plcChannel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
+        QSettings().setValue(QStringLiteral("plc/channel"), index);
+    });
+    m_plcHighpass = new QCheckBox(tr("Filter CP PWM (1.8 MHz high-pass)"), plcBody);
+    m_plcHighpass->setChecked(QSettings().value(QStringLiteral("plc/highpass"), true).toBool());
+    m_plcHighpass->setToolTip(tr("Applied during decoding only. Saved samples stay unchanged. Cannot restore clipped PLC signals."));
+    plcLayout->addWidget(m_plcHighpass);
+    connect(m_plcHighpass, &QCheckBox::toggled, this, [](bool on) {
+        QSettings().setValue(QStringLiteral("plc/highpass"), on);
+    });
+    m_plcBeacon = new QCheckBox(tr("Decode complete Beacon (CRC32)"), plcBody);
+    m_plcBeacon->setChecked(QSettings().value(QStringLiteral("plc/beacon"), true).toBool());
+    m_plcBeacon->setToolTip(tr("Requires both header CRC24 and payload CRC32. Disable for PHY headers only."));
+    plcLayout->addWidget(m_plcBeacon);
+    connect(m_plcBeacon, &QCheckBox::toggled, this, [](bool on) {
+        QSettings().setValue(QStringLiteral("plc/beacon"), on);
+    });
+    m_plcNext = new QCheckBox(tr("Decode next stopped raw capture"), plcBody);
     plcLayout->addWidget(m_plcNext);
+    m_plcContinuous = new QCheckBox(tr("Save and queue each new stopped capture"), plcBody);
+    plcLayout->addWidget(m_plcContinuous);
+    m_plcStatus = new QLabel(plcBody);
+    m_plcStatus->setWordWrap(true);
+    plcLayout->addWidget(m_plcStatus);
+    auto *plcFolder = new QPushButton(tr("Open saved captures"), plcBody);
+    plcLayout->addWidget(plcFolder);
+    connect(plcFolder, &QPushButton::clicked, this, [this] {
+        const QString path = plcCaptureDirectory();
+        QDir().mkpath(path);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    });
     m_plcLog = new QPlainTextEdit(plcBody);
     m_plcLog->setReadOnly(true);
     m_plcLog->setMaximumBlockCount(1000);
@@ -318,21 +362,54 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_plcProcess = new QProcess(this);
     m_plcProcess->setProcessChannelMode(QProcess::MergedChannels);
     connect(m_plcProcess, &QProcess::readyRead, this, [this] {
-        const QString out = QString::fromLocal8Bit(m_plcProcess->readAll());
+        const QByteArray bytes = m_plcProcess->readAll();
+        if (m_plcBeaconRunning) {
+            // Beacon CLI emits JSON. Show a short verified summary when it finishes,
+            // keeping bounded raw output only as a fallback if no sidecar was written.
+            const qsizetype room = 262144 - m_plcDecoderOutput.size();
+            if (room > 0) m_plcDecoderOutput.append(bytes.left(room));
+            return;
+        }
+        const QString out = QString::fromLocal8Bit(bytes);
         if (!out.isEmpty()) {
             m_plcLog->moveCursor(QTextCursor::End);
             m_plcLog->insertPlainText(out);
             m_plcLog->ensureCursorVisible();
         }
     });
+    m_plcDeadline = new QTimer(this);
+    m_plcDeadline->setSingleShot(true);
+    connect(m_plcDeadline, &QTimer::timeout, this, [this] {
+        m_plcLog->appendPlainText(tr("Decoder timeout (45 s). Capture kept: %1").arg(m_plcCapturePath));
+        m_plcProcess->kill();
+    });
+    connect(m_plcProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart) return; // finished handles crashes/timeouts.
+        m_plcDeadline->stop();
+        ++m_plcDeferred;
+        m_plcLog->appendPlainText(tr("Could not start Python: %1. Capture kept: %2")
+                                  .arg(m_plcProcess->errorString(), m_plcCapturePath));
+        m_plcCapturePath.clear();
+        updatePlcStatus();
+        QTimer::singleShot(0, this, &MainWindow::startNextPlcDecode);
+    });
     connect(m_plcProcess,
             QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this](int code, QProcess::ExitStatus) {
+                m_plcDeadline->stop();
+                QFile outcome(m_plcCapturePath + QStringLiteral(".decode.json"));
+                QJsonObject result;
+                if (outcome.open(QIODevice::ReadOnly)) result = QJsonDocument::fromJson(outcome.readAll()).object();
+                if (!result.isEmpty()) m_plcLog->appendPlainText(plcOutcomeText(result));
+                else if (m_plcBeaconRunning && !m_plcDecoderOutput.isEmpty())
+                    m_plcLog->appendPlainText(QString::fromLocal8Bit(m_plcDecoderOutput));
                 m_plcLog->appendPlainText(tr("Decoder exited (%1). Capture: %2")
-                                              .arg(code)
-                                              .arg(m_plcCapturePath));
+                                              .arg(code).arg(m_plcCapturePath));
                 m_plcCapturePath.clear();
+                updatePlcStatus();
+                QTimer::singleShot(0, this, &MainWindow::startNextPlcDecode);
             });
+    updatePlcStatus();
     connect(m_analysis, &AnalysisPanel::wantRequest, this, &MainWindow::wantLatestRequest);
     connect(m_analysis, &AnalysisPanel::wantSet, this, &MainWindow::wantSet);
     connect(m_analysisAct, &QAction::toggled, m_analysisDock, &QDockWidget::setVisible);
@@ -823,6 +900,11 @@ void MainWindow::updateModeTip()
 
 MainWindow::~MainWindow()
 {
+    if (m_plcProcess && m_plcProcess->state() != QProcess::NotRunning) {
+        m_plcProcess->disconnect(this);
+        m_plcProcess->kill();
+        m_plcProcess->waitForFinished(1000);
+    }
     m_thread->quit();
     m_thread->wait(2000);
 }
@@ -898,6 +980,7 @@ void MainWindow::toggleConnect()
 
 void MainWindow::onOpened(const QString &port)
 {
+    m_plcLastSequence[0] = m_plcLastSequence[1] = -1;
     m_online = true;
     if (port != m_lastPort)
         m_parOurs = false; // another meter: a parallel mode found there is not ours
@@ -1361,70 +1444,160 @@ void MainWindow::saveCsv(bool whole)
     statusBar()->showMessage(tr("Saved %1 rows to %2").arg(rows).arg(path), 8000);
 }
 
-void MainWindow::handlePlcRecord(const WaveFrame &rec)
+QString MainWindow::plcCaptureDirectory() const
 {
-    if (!m_plcNext || !m_plcNext->isChecked() || rec.running || !rec.full)
-        return;
-    m_plcNext->setChecked(false);
-    const ChannelFrame &ch = rec.ch[0];
-    if (!ch.valid || ch.v.isEmpty() || ch.isPeak() || ch.xinc <= 0.0) {
-        m_plcLog->appendPlainText(tr("Capture skipped: CH1 is not a full raw record. "
-                                     "Check that the scope is stopped and the channel is enabled."));
-        return;
-    }
-    if (m_plcProcess->state() != QProcess::NotRunning) {
-        m_plcLog->appendPlainText(tr("Decoder is still processing the previous capture."));
-        return;
-    }
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+        .filePath(QStringLiteral("Zoyi PLC PoC captures"));
+}
 
+void MainWindow::updatePlcStatus()
+{
+    if (!m_plcStatus) return;
+    m_plcStatus->setText(tr("Saved: %1 | Queued: %2/8 | Decoder: %3 | Saved for later: %4")
+        .arg(m_plcSaved).arg(m_plcPending.size())
+        .arg(m_plcCapturePath.isEmpty() ? tr("idle") : tr("working")).arg(m_plcDeferred));
+}
+
+QStringList MainWindow::plcDecodeArguments(const PlcCapture &capture, const QString &appDir)
+{
+    const QString script = QDir(appDir).filePath(QStringLiteral("plc_poc/") + capture.decoderScript);
+    const QString decoder = QDir(appDir).filePath(QStringLiteral("plc_poc/hpgp-emis-rx"));
+    return {script, QStringLiteral("--input"), capture.path,
+            QStringLiteral("--sample-rate"), QString::number(capture.sampleRate, 'g', 12),
+            QStringLiteral("--channel"), QString::number(capture.channel + 1),
+            QStringLiteral("--highpass-hz"), QString::number(capture.highpassHz),
+            QStringLiteral("--decoder-dir"), decoder,
+            QStringLiteral("--json-output"), capture.path + QStringLiteral(".decode.json")};
+}
+
+QString MainWindow::plcOutcomeText(const QJsonObject &result)
+{
+    const QString status = result.value(QStringLiteral("status")).toString(QStringLiteral("unknown"));
+    if (status == QStringLiteral("valid_beacon") && result.value(QStringLiteral("header_crc_ok")).toBool() &&
+        result.value(QStringLiteral("payload_crc_ok")).toBool() && result.value(QStringLiteral("payload_decoded")).toBool() &&
+        result.value(QStringLiteral("beacon")).isObject()) {
+        const QJsonObject beacon = result.value(QStringLiteral("beacon")).toObject();
+        return tr("BEACON VERIFIED: header CRC24 OK, payload CRC32 OK\nNID: %1 | Source TEI: %2 | Management entries: %3")
+            .arg(beacon.value(QStringLiteral("network_id_hex")).toString())
+            .arg(beacon.value(QStringLiteral("source_tei")).toInt())
+            .arg(beacon.value(QStringLiteral("management_entry_count")).toInt());
+    }
+    if (result.value(QStringLiteral("header_crc_ok")).toBool())
+        return tr("Header CRC24 OK; payload not validated (%1)").arg(status);
+    return tr("No valid header (%1)").arg(status);
+}
+
+void MainWindow::startNextPlcDecode()
+{
+    if (m_plcProcess->state() != QProcess::NotRunning || !m_plcCapturePath.isEmpty() || m_plcPending.isEmpty()) return;
+    const PlcCapture capture = m_plcPending.takeFirst();
     const QString appDir = QCoreApplication::applicationDirPath();
-    const QString script = QDir(appDir).filePath(QStringLiteral("plc_poc/decode_capture.py"));
+    const QStringList arguments = plcDecodeArguments(capture, appDir);
+    const QString script = arguments.first();
     const QString decoder = QDir(appDir).filePath(QStringLiteral("plc_poc/hpgp-emis-rx"));
     if (!QFileInfo::exists(script) || !QFileInfo::exists(decoder)) {
-        m_plcLog->appendPlainText(tr("Decoder files missing beside zoyi_gui.exe: plc_poc."));
+        m_plcDeferred += 1 + m_plcPending.size();
+        m_plcPending.clear();
+        m_plcLog->appendPlainText(tr("Decoder files missing beside zoyi_gui.exe (plc_poc). All captures kept for later."));
+        updatePlcStatus();
         return;
     }
+    m_plcCapturePath = capture.path;
+    m_plcBeaconRunning = capture.decoderScript == QStringLiteral("decode_beacon.py");
+    m_plcDecoderOutput.clear();
+    m_plcLog->appendPlainText(m_plcBeaconRunning ? tr("Decoding complete Beacon (CRC24 + CRC32 required)")
+                                              : tr("Decoding PHY header only"));
+    m_plcProcess->setProgram(QStringLiteral("python"));
+    m_plcProcess->setArguments(arguments);
+    m_plcDeadline->start(45000);
+    m_plcProcess->start();
+    updatePlcStatus();
+}
 
-    const QString captureDir = QDir(QStandardPaths::writableLocation(
-        QStandardPaths::DocumentsLocation)).filePath(QStringLiteral("Zoyi PLC PoC captures"));
+void MainWindow::handlePlcRecord(const WaveFrame &rec)
+{
+    if (!m_plcNext || (!m_plcNext->isChecked() && !m_plcContinuous->isChecked()) || rec.running || !rec.full)
+        return;
+    const int channel = m_plcChannel->currentData().toInt();
+    if (rec.seq < 0 || rec.seq == m_plcLastSequence[channel]) return;
+    const ChannelFrame &ch = rec.ch[channel];
+    if (!ch.valid || ch.v.isEmpty() || ch.isPeak() || ch.stride != 1 || ch.xinc <= 0.0 ||
+        !std::isfinite(ch.xinc) || ch.v.size() != rec.recN) {
+        m_plcLog->appendPlainText(tr("Capture skipped: CH%1 is not a complete raw record. Check the stopped scope and channel.").arg(channel + 1));
+        m_plcNext->setChecked(false);
+        return;
+    }
+    const QString captureDir = plcCaptureDirectory();
     if (!QDir().mkpath(captureDir)) {
         m_plcLog->appendPlainText(tr("Could not create capture folder: %1").arg(captureDir));
+        m_plcNext->setChecked(false);
         return;
     }
+    const QDateTime received = QDateTime::currentDateTimeUtc();
     const QString capture = QDir(captureDir).filePath(
-        QStringLiteral("scope_%1.f32")
-            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"))));
-    QFile file(capture);
+        QStringLiteral("scope_%1_ch%2_seq%3_%4.f32").arg(received.toString(QStringLiteral("yyyyMMdd_HHmmss_zzz")))
+            .arg(channel + 1).arg(rec.seq).arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8)));
+    QSaveFile file(capture);
     if (!file.open(QIODevice::WriteOnly)) {
         m_plcLog->appendPlainText(tr("Could not write capture: %1").arg(capture));
+        m_plcNext->setChecked(false);
         return;
     }
     QDataStream stream(&file);
     stream.setByteOrder(QDataStream::LittleEndian);
     stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
-    for (float v : ch.v)
-        stream << v;
-    file.close();
-    if (stream.status() != QDataStream::Ok) {
-        m_plcLog->appendPlainText(tr("Could not save all capture samples."));
+    for (float v : ch.v) stream << v;
+    if (stream.status() != QDataStream::Ok || !file.commit()) {
+        m_plcLog->appendPlainText(tr("Could not save all capture samples: %1").arg(capture));
+        m_plcNext->setChecked(false);
         return;
     }
-
-    m_plcLog->appendPlainText(tr("Saved %1 CH1 points at %2 MSa/s. Starting PC-side PHY decode…")
-                                  .arg(ch.v.size())
-                                  .arg(1.0 / ch.xinc / 1e6, 0, 'f', 1));
-    m_plcCapturePath = capture;
-    m_plcProcess->setProgram(QStringLiteral("python"));
-    m_plcProcess->setArguments({script, QStringLiteral("--input"), capture,
-                                QStringLiteral("--sample-rate"),
-                                QString::number(1.0 / ch.xinc, 'g', 12),
-                                QStringLiteral("--decoder-dir"), decoder});
-    m_plcProcess->start();
-    if (!m_plcProcess->waitForStarted(1500)) {
-        m_plcLog->appendPlainText(tr("Could not start Python. Install Python 3 and NumPy/SciPy, "
-                                     "then check that 'python' is on PATH."));
-        m_plcCapturePath.clear();
+    m_plcLastSequence[channel] = rec.seq;
+    m_plcNext->setChecked(false);
+    ++m_plcSaved;
+    const double sampleRate = 1.0 / ch.xinc;
+    const int highpassHz = m_plcHighpass->isChecked() ? 1800000 : 0;
+    const QString decoderScript = m_plcBeacon->isChecked() ? QStringLiteral("decode_beacon.py") : QStringLiteral("decode_capture.py");
+    const QJsonObject metadata{
+        {QStringLiteral("schema"), QStringLiteral("zoyi-plc-capture-v1")},
+        {QStringLiteral("source"), QStringLiteral("zoyi_gui")},
+        {QStringLiteral("device_idn"), m_idn},
+        {QStringLiteral("sequence"), rec.seq},
+        {QStringLiteral("received_utc"), received.toString(Qt::ISODateWithMs)},
+        {QStringLiteral("timestamp_kind"), QStringLiteral("PC receipt time, not RF arrival time")},
+        {QStringLiteral("channel"), channel + 1},
+        {QStringLiteral("format"), QStringLiteral("little-endian float32 volts")},
+        {QStringLiteral("samples"), int(ch.v.size())},
+        {QStringLiteral("sample_rate_hz"), sampleRate},
+        {QStringLiteral("duration_s"), ch.v.size() * ch.xinc},
+        {QStringLiteral("full_raw"), true},
+        {QStringLiteral("stored_signal"), QStringLiteral("unfiltered calibrated volts")},
+        {QStringLiteral("decoder_highpass_hz"), highpassHz},
+        {QStringLiteral("decoder_script"), decoderScript},
+        {QStringLiteral("stride"), ch.stride},
+        {QStringLiteral("xorigin_s"), ch.xorig},
+        {QStringLiteral("yinc_v"), ch.yinc},
+        {QStringLiteral("yorg"), ch.yorg},
+        {QStringLiteral("yref"), ch.yref},
+        {QStringLiteral("timebase_s_per_div"), rec.scal},
+        {QStringLiteral("trigger_position_percent"), rec.pos},
+        {QStringLiteral("coupling_note"), QStringLiteral("Use suitable CP/PLC coupling; AC alone does not remove CP PWM")}
+    };
+    QSaveFile metaFile(capture + QStringLiteral(".json"));
+    const QByteArray metaBytes = QJsonDocument(metadata).toJson();
+    if (!metaFile.open(QIODevice::WriteOnly) || metaFile.write(metaBytes) != metaBytes.size() || !metaFile.commit())
+        m_plcLog->appendPlainText(tr("Warning: metadata could not be saved for %1").arg(capture));
+    m_plcLog->appendPlainText(tr("Saved CH%1 seq %2: %3 points at %4 MSa/s (%5 ms): %6")
+        .arg(channel + 1).arg(rec.seq).arg(ch.v.size()).arg(sampleRate / 1e6, 0, 'f', 2)
+        .arg(ch.v.size() * ch.xinc * 1e3, 0, 'f', 3).arg(capture));
+    if (m_plcPending.size() >= 8) {
+        ++m_plcDeferred;
+        m_plcLog->appendPlainText(tr("Decoder queue full. Capture saved for later processing."));
+    } else {
+        m_plcPending.append({capture, sampleRate, channel, highpassHz, decoderScript});
+        startNextPlcDecode();
     }
+    updatePlcStatus();
 }
 
 void MainWindow::showDeviceInfo()
