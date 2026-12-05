@@ -154,6 +154,35 @@ SETTINGS = ['TIM:SCAL', 'TRIG:POS', 'TRIG:SWE', 'TRIG:MODE', 'TRIG:EDGE:SOUR',
             'CHAN1:OFFS', 'CHAN2:DISP', 'CHAN2:COUP', 'CHAN2:PROB', 'CHAN2:SCAL', 'CHAN2:OFFS']
 
 
+def restore_settings(scope, original, initial_state):
+    """Restore dependent settings in physical order, including implicit changes.
+
+    Channel disable can move the trigger source; scale/probe/offset change the
+    meaning of its ADC threshold. Restore those before assigning trigger volts.
+    """
+    scope.checked('STOP')
+    def restore(key):
+        value = original.get(key)
+        if value is not None and value != 'NAN':
+            scope.checked(f'{key} {value}')
+    # Never transiently disable the last input, even when switching CH1/CH2.
+    for enabled in (True, False):
+        for key in ('CHAN1:DISP', 'CHAN2:DISP'):
+            if original.get(key) in ('0', '1') and (original[key] == '1') == enabled:
+                restore(key)
+    for channel in (1, 2):
+        for field in ('COUP', 'PROB', 'SCAL', 'OFFS'):
+            restore(f'CHAN{channel}:{field}')
+    # Memory depth is per enabled channel, so allocation must already match.
+    for key in ('TIM:SCAL', 'ACQ:ROLL', 'ACQ:MDEP', 'ACQ:INT',
+                'TRIG:EDGE:SOUR', 'TRIG:MODE', 'TRIG:EDGE:SLOP',
+                'TRIG:WHEN', 'TRIG:TIME:LOW', 'TRIG:TIME:UPP',
+                'TRIG:EDGE:NREJ', 'TRIG:POS', 'TRIG:EDGE:LEV', 'TRIG:SWE'):
+        restore(key)
+    if initial_state != 'STOP':
+        scope.checked('RUN')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--port', required=True)
@@ -163,7 +192,7 @@ def main():
     ap.add_argument('--captures', type=int, default=20)
     ap.add_argument('--trigger-timeout', type=float, default=30)
     ap.add_argument('--force', action='store_true', help='Force after arming: transfer benchmark, NOT evidence of a PLC trigger')
-    ap.add_argument('--preset', choices=['cp-negative'], help='Measured direct-BNC setup: AC, 2 V/div, short negative pulse; temporarily replaces settings')
+    ap.add_argument('--preset', choices=['cp-negative'], help='Measured direct-BNC setup: AC, 2.5 V/div, offset -4.25 V, short negative pulse; temporarily replaces settings')
     ap.add_argument('--trigger-level', type=float, default=-5.2, help='Threshold volts for cp-negative; depends on CP duty/plateau')
     ap.add_argument('--depth', type=int, choices=[65536, 131072, 262144, 524288])
     ap.add_argument('--timebase', type=float, help='Seconds/div; actual sample rate is read back')
@@ -178,7 +207,7 @@ def main():
         ap.error('trigger level must be finite')
     args.output.mkdir(parents=True, exist_ok=False)
     report = dict(started_utc=utc_now(), port=args.port, mode=args.mode, captures=[], errors=[],
-                  expected_messages_per_second=4, loss_rate=None,
+                  expected_messages_per_second=None, loss_rate=None,
                   loss_note='Cannot infer missed messages from capture count without an independent reference.')
     report['requested'] = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     modified = []
@@ -203,8 +232,8 @@ def main():
             if args.preset:
                 changes = [('ACQ:INT', 0), (f'CHAN{args.channel}:DISP', 1),
                            (f'CHAN{3-args.channel}:DISP', 0), (f'CHAN{args.channel}:COUP', 'AC'),
-                           (f'CHAN{args.channel}:PROB', 1), (f'CHAN{args.channel}:SCAL', 2),
-                           (f'CHAN{args.channel}:OFFS', 0), ('TRIG:EDGE:SOUR', f'CHAN{args.channel}'),
+                           (f'CHAN{args.channel}:PROB', 1), (f'CHAN{args.channel}:SCAL', 2.5),
+                           (f'CHAN{args.channel}:OFFS', -4.25), ('TRIG:EDGE:SOUR', f'CHAN{args.channel}'),
                            ('TRIG:MODE', 'PULS'), ('TRIG:EDGE:SLOP', 'NEG'), ('TRIG:WHEN', 'LESS'),
                            ('TRIG:TIME:UPP', '500ns'), ('TRIG:EDGE:LEV', args.trigger_level),
                            ('TRIG:EDGE:NREJ', 0)]
@@ -279,18 +308,7 @@ def main():
         finally:
             if args.mode != 'inspect' and report.get('identity', '').startswith('OpenOSC,'):
                 try:
-                    scope.checked('STOP')
-                    # Restore channel allocation before its per-channel memory depth.
-                    deferred = {'CHAN1:DISP', 'CHAN2:DISP', 'ACQ:MDEP', 'ACQ:INT'}
-                    for key, value in reversed(modified):
-                        if key not in deferred:
-                            scope.checked(f'{key} {value}')
-                    for key in ('CHAN1:DISP', 'CHAN2:DISP', 'ACQ:MDEP', 'ACQ:INT'):
-                        if key in dict(modified) or (key == 'ACQ:MDEP' and args.preset):
-                            scope.checked(f"{key} {report['settings'][key]}")
-                    scope.checked('TRIG:SWE ' + report['settings']['TRIG:SWE'])
-                    if report.get('initial_state') != 'STOP':
-                        scope.checked('RUN')
+                    restore_settings(scope, report['settings'], report.get('initial_state', 'STOP'))
                 except Exception as exc:
                     report['errors'].append('Restore failed: ' + str(exc))
             report['finished_utc'] = utc_now()

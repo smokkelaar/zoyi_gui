@@ -1,11 +1,21 @@
 # ZOYI ZT703S / ZT706S desktop app
 
-This fork adds experimental PLC recording and Beacon decoding. See
+This fork adds experimental live PLC recording and Beacon decoding. Connect
+the scope, open **More > PLC / HPGP decoder (experimental)**, choose the physical
+input (CH2 for the tested setup), and press **Start live Beacons**. The app
+temporarily hands its USB connection to the capture backend. **Stop and restore**
+restores the scope settings before reconnecting the waveform view. See
 [the tested capture workflow](plc_poc/PLC-EXPERIMENT.txt) and
 [decoder setup and validation](plc_poc/DECODER.txt). Complete Beacon fields
 are shown only after both header CRC24 and payload CRC32 pass. ISO 15118
-application messages are not decoded. For automatic sessions, package
-`packaging/START-PLC-OPNAME.cmd` beside the executable and `plc_poc` directory.
+application messages are not decoded. The latest 100 captures have receipt
+timestamps, verification results and inspectable details; all raw files remain
+in `Documents/Zoyi PLC PoC captures/live_*`, including captures deferred by the
+bounded decoder queue. Live monitoring needs PLC-CAP1 firmware with the
+`CAPTURE` capability; scopes already running it do not need another firmware
+flash for this app update. Keep the `plc_poc` directory beside the executable
+and install its Python dependencies. The separate `packaging/START-PLC-OPNAME.cmd` remains available
+for the earlier batch workflow with the GUI closed.
 
 A desktop front end for the ZOYI ZT703S and ZT706S scopemeters running
 [OpenOSC](https://github.com/bve/OpenOSC) firmware. It talks to the meter over

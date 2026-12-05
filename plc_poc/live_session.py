@@ -1,0 +1,264 @@
+"""Live OpenOSC Beacon monitor. JSONL stdout; send STOP on stdin to restore and exit.
+
+One serial owner, bounded asynchronous decoding, all captures retained on disk.
+"""
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import queue
+import sys
+import threading
+import time
+import serial
+from capture_session import Scope, SETTINGS, save_frame, write_json, restore_settings
+
+
+def emit(kind, **fields):
+    fields.setdefault('timestamp', datetime.now(timezone.utc).isoformat(timespec='milliseconds'))
+    print(json.dumps(dict(type=kind, **fields), allow_nan=False), flush=True)
+
+
+def publish_event(kind, log, **data):
+    """A disconnected GUI or full log disk must never prevent scope restoration."""
+    data.setdefault('timestamp', datetime.now(timezone.utc).isoformat(timespec='milliseconds'))
+    success = True
+    try:
+        emit(kind, **data)
+    except (OSError, ValueError):
+        success = False
+    try:
+        log.write(json.dumps(dict(type=kind, **data), allow_nan=False)+'\n')
+        log.flush()
+    except (OSError, ValueError):
+        success = False
+    return success
+
+
+def decoder_worker(decoder_dir):
+    from decode_beacon import decode_beacon
+    print(json.dumps(dict(type='worker_ready')), flush=True)
+    for line in sys.stdin:
+        job = json.loads(line)
+        print(json.dumps(dict(type='decode_start', path=job['path'], sequence=job['sequence'])), flush=True)
+        try:
+            result = decode_beacon(job['path'], job['sample_rate_hz'], decoder_dir, highpass_hz=1_800_000)
+        except Exception as exc:
+            result = dict(status='error', error=str(exc), header_crc_ok=False, payload_crc_ok=False, payload_decoded=False, beacon=None)
+        write_json(Path(job['path']).with_suffix('.beacon.json'), result)
+        print(json.dumps(dict(type='beacon', path=job['path'], sequence=job['sequence'],
+                         received_utc=job['received_utc'], result=result), allow_nan=False), flush=True)
+
+
+class DecoderQueue:
+    def __init__(self, decoder_dir, event=emit):
+        self.decoder_dir, self.event = str(decoder_dir), event
+        self.active_at = None
+        self.pending = self.deferred = self.valid = self.headers = 0
+        self.start()
+    def start(self):
+        import subprocess
+        self.results = queue.Queue()
+        self.start_at = time.monotonic()
+        self.ready = False
+        self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+            '--decoder-worker', '--decoder-dir', self.decoder_dir], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        # A restarted worker must not receive late output from the old reader.
+        results = self.results
+        def read_output(stream, errors=False):
+            for line in stream:
+                try: value = json.loads(line) if not errors else dict(type='worker_diagnostic', message=line.strip())
+                except ValueError: value = dict(type='worker_diagnostic',message=line.strip())
+                results.put(value)
+        threading.Thread(target=read_output,args=(self.process.stdout,),daemon=True).start()
+        threading.Thread(target=read_output,args=(self.process.stderr,True),daemon=True).start()
+    def submit(self, job):
+        if self.pending >= 4 or self.process.poll() is not None:
+            self.deferred += 1
+            return False
+        self.process.stdin.write(json.dumps(job)+'\n');self.process.stdin.flush()
+        self.pending += 1
+        return True
+    def poll(self, check=True):
+        while True:
+            try: value = self.results.get_nowait()
+            except queue.Empty: break
+            kind = value.pop('type')
+            if kind == 'worker_ready':
+                self.ready = True
+                continue
+            if kind == 'decode_start': self.active_at = time.monotonic()
+            elif kind == 'beacon':
+                self.pending = max(0, self.pending-1)
+                self.active_at = None
+                result = value.get('result', {})
+                self.headers += bool(result.get('header_crc_ok'))
+                self.valid += bool(result.get('header_crc_ok') and result.get('payload_crc_ok') and result.get('payload_decoded'))
+            self.event(kind, **value)
+        timed_out = self.active_at and time.monotonic()-self.active_at > 45
+        startup_failed = not self.ready and time.monotonic()-self.start_at > 30
+        if check and (timed_out or startup_failed or self.process.poll() is not None):
+            self.event('error', message='Decoder stopped or timed out; raw captures retained; restarting worker')
+            self.deferred += self.pending
+            self.pending = 0
+            self.close()
+            self.active_at = None
+            self.start()
+    def close(self):
+        import subprocess
+        if self.process.stdin and not self.process.stdin.closed: self.process.stdin.close()
+        try: self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            try: self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill();self.process.wait(timeout=2)
+        self.poll(check=False)
+        self.deferred += self.pending
+        self.pending = 0
+
+
+class LiveScope:
+    def __init__(self, scope, args):
+        self.scope, self.args = scope, args
+        self.modified = []
+        self.original = {}
+        self.initial_state = 'STOP'
+        self.restored = False
+    def prepare(self):
+        s, a = self.scope, self.args
+        identity = s.line('*IDN?')
+        if not identity.startswith('OpenOSC,'): raise ValueError('Expected OpenOSC; refusing scope control')
+        self.capabilities = s.line('SYST:CAP?')
+        if 'CAPTURE' not in self.capabilities: raise ValueError('Install PLC-CAP1 firmware with capture metadata first')
+        self.initial_state = s.line('TRIG:STAT?')
+        self.original = {key:s.line(key+'?') for key in SETTINGS}
+        write_json(a.output/'original-settings.json', dict(identity=identity, capabilities=self.capabilities,
+                   settings=self.original, state=self.initial_state))
+        s.checked('STOP')
+        changes = [('ACQ:INT',0),(f'CHAN{a.channel}:DISP',1),(f'CHAN{3-a.channel}:DISP',0),
+                   (f'CHAN{a.channel}:COUP',a.coupling),(f'CHAN{a.channel}:PROB',1),
+                   (f'CHAN{a.channel}:SCAL',a.scale),(f'CHAN{a.channel}:OFFS',a.offset),
+                   ('TRIG:EDGE:SOUR',f'CHAN{a.channel}'),('TRIG:MODE','PULS'),('TRIG:EDGE:SLOP','NEG'),
+                   ('TRIG:WHEN','LESS'),('TRIG:TIME:UPP','500ns'),('TRIG:EDGE:LEV',a.trigger_level),
+                   ('TRIG:EDGE:NREJ',0),('TRIG:POS',25),('ACQ:MDEP',a.depth),('TIM:SCAL','1e-6')]
+        for key,value in changes:
+            if self.original[key]=='NAN': raise ValueError('Cannot preserve '+key)
+            self.modified.append(key)
+            s.checked(f'{key} {value}')
+        for command in ('WAV:MODE RAW','WAV:FORM BYTE','WAV:POIN 0','WAV:POIN:MODE STR','WAV:STAR 1'):
+            s.checked(command)
+        s.checked('RUN')
+        return identity
+    def restore(self):
+        if not self.original: return
+        restore_settings(self.scope, self.original, self.initial_state)
+        self.restored = True
+
+
+def listen_stop(stop):
+    for line in sys.stdin:
+        if line.strip().upper() == 'STOP':
+            stop.set()
+            return
+    stop.set()  # Parent disappeared: release the instrument instead of running orphaned.
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--port',required=True)
+    ap.add_argument('--channel',type=int,choices=(1,2),default=2)
+    ap.add_argument('--output',type=Path,required=True)
+    ap.add_argument('--decoder-dir',type=Path,required=True)
+    ap.add_argument('--depth',type=int,choices=(65536,131072,262144,524288),default=262144)
+    ap.add_argument('--scale',type=float,choices=(1,2,2.5,5,10),default=2.5)
+    ap.add_argument('--offset',type=float,default=-4.25)
+    ap.add_argument('--coupling',choices=('AC','DC'),default='AC')
+    ap.add_argument('--trigger-level',type=float,default=-5.2)
+    ap.add_argument('--seconds',type=float,default=0,help='Optional bounded session; 0 means until Stop')
+    a=ap.parse_args()
+    import math
+    if not all(math.isfinite(x) for x in (a.offset,a.trigger_level,a.seconds)) or a.seconds<0:
+        ap.error('settings must be finite and seconds nonnegative')
+    if not a.decoder_dir.is_dir(): ap.error('receiver dependency directory missing')
+    a.output.mkdir(parents=True,exist_ok=False)
+    stop=threading.Event()
+    threading.Thread(target=listen_stop,args=(stop,),daemon=True).start()
+    decoder=None; device=None; port=None; count=0; failed=False
+    began=time.monotonic()
+    log=(a.output/'events.jsonl').open('w',encoding='utf-8')
+    def event(kind,**data):
+        nonlocal failed
+        if not publish_event(kind, log, **data):
+            failed = True
+            stop.set()
+    try:
+        event('status',message='Opening scope and saving settings',path=str(a.output))
+        port=serial.Serial(a.port,115200,timeout=3,write_timeout=3)
+        scope=Scope(port);device=LiveScope(scope,a)
+        identity=device.prepare()
+        event('status',message='Settling analogue input',identity=identity)
+        stop.wait(2)
+        scope.checked('STOP')
+        write_json(a.output/'applied-settings.json',dict(settings=scope.line('ACQ:SETT?'), status=scope.line('ACQ:STAT?')))
+        decoder=DecoderQueue(a.decoder_dir,event)
+        while not stop.is_set() and (not a.seconds or time.monotonic()-began<a.seconds):
+            before=scope.line('ACQ:FRAM?');armed=time.monotonic()
+            scope.checked('SING')
+            last_status=0
+            while not stop.is_set():
+                decoder.poll()
+                if a.seconds and time.monotonic()-began>=a.seconds: stop.set();break
+                state=scope.line('TRIG:STAT?')
+                if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
+                if time.monotonic()-last_status>=1:
+                    event('status',message='Waiting for negative pulse',captured=count,queued=decoder.pending,
+                          deferred=decoder.deferred,valid_beacons=decoder.valid)
+                    last_status=time.monotonic()
+                stop.wait(.02)
+            if stop.is_set(): break
+            completed=time.monotonic()
+            scope.send('WAV:SNAP');scope.send(f'WAV:SOUR CHAN{a.channel}')
+            pre=scope.line('WAV:PRE?').split(',')
+            if len(pre)!=10: raise ValueError('Invalid raw preamble')
+            scope.checked('WAV:STOP '+str(int(pre[2])))
+            started=time.monotonic();payload=scope.block('WAV:FRAM?');transfer=time.monotonic()-started
+            cap=scope.line('WAV:CAP?')
+            error=scope.line('SYST:ERR?')
+            if not error.startswith('0,'): raise RuntimeError(error)
+            count+=1
+            metadata=save_frame(a.output,count,payload,dict(armed_elapsed_s=armed-began,waiting_s=completed-armed,
+                transfer_s=transfer,capture_metadata_csv=cap,forced_by_collector=False,trigger_proven=False),a.channel)
+            path=a.output/f"{count:04d}_seq{metadata['sequence']}.f32"
+            queued=decoder.submit(dict(path=str(path),sequence=metadata['sequence'],
+                received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz']))
+            event('capture',path=str(path),sequence=metadata['sequence'],received_utc=metadata['received_utc'],
+                  sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
+                  queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred)
+            decoder.poll()
+    except (Exception,KeyboardInterrupt) as exc:
+        failed=True
+        event('error',message=f'{type(exc).__name__}: {exc}')
+    finally:
+        event('status',message='Stopping and restoring scope settings')
+        if device:
+            try: device.restore()
+            except Exception as exc:
+                failed=True;event('error',message='Scope restore failed: '+str(exc))
+        if port: port.close()
+        if decoder: decoder.close()
+        event('stopped',restored=bool(device and device.restored),captured=count,path=str(a.output),failed=failed)
+        log.close()
+    return int(failed)
+
+
+if __name__=='__main__':
+    if '--decoder-worker' in sys.argv:
+        worker_parser=argparse.ArgumentParser()
+        worker_parser.add_argument('--decoder-worker',action='store_true')
+        worker_parser.add_argument('--decoder-dir',required=True)
+        decoder_worker(worker_parser.parse_args().decoder_dir)
+    else:
+        raise SystemExit(main())

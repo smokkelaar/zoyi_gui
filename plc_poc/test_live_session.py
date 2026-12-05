@@ -1,0 +1,259 @@
+"""Hardware-free checks of live ownership, restoration and decoder boundaries."""
+import io
+import json
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import live_session as live
+
+
+class FakeScope:
+    def __init__(self, state='WAIT', fail_command=None):
+        self.state = state
+        self.fail_command = fail_command
+        self.commands = []
+        self.settings = {key: '0' for key in live.SETTINGS}
+        self.settings.update({'ACQ:INT': '1', 'ACQ:MDEP': '524288',
+                              'CHAN1:DISP': '1', 'CHAN2:DISP': '0',
+                              'CHAN1:COUP': 'DC', 'CHAN2:COUP': 'DC',
+                              'CHAN1:PROB': '10', 'CHAN2:PROB': '1',
+                              'CHAN1:SCAL': '1', 'CHAN2:SCAL': '5',
+                              'CHAN2:OFFS': '2', 'TRIG:SWE': 'NORM',
+                              'TRIG:MODE': 'EDGE', 'TRIG:EDGE:SOUR': 'CHAN1',
+                              'TRIG:EDGE:SLOP': 'POS', 'TRIG:EDGE:LEV': '18',
+                              'TIM:SCAL': '1e-4'})
+        self.original = self.settings.copy()
+
+    def line(self, command):
+        if command == '*IDN?': return 'OpenOSC,ZT703S,TEST,PLC-CAP1'
+        if command == 'SYST:CAP?': return 'CAPTURE'
+        if command == 'TRIG:STAT?': return self.state
+        return self.settings[command[:-1]]
+
+    def checked(self, command):
+        self.commands.append(command)
+        if command in ('STOP', 'RUN'):
+            self.state = command
+            return
+        key, value = command.split(' ', 1)
+        proposed = dict(self.settings, **{key: value})
+        # Firmware rejects an interleave mode with both channels enabled.
+        if proposed['ACQ:INT'] == '1' and (proposed['CHAN1:DISP'] != '1' or proposed['CHAN2:DISP'] != '0'):
+            raise RuntimeError('invalid interleave/channel combination')
+        if key == 'TRIG:EDGE:SOUR' and proposed[value + ':DISP'] != '1':
+            raise RuntimeError('SCPI -221: trigger source must be enabled')
+        if key == 'TRIG:EDGE:LEV':
+            channel = proposed['TRIG:EDGE:SOUR']
+            scale = float(proposed[channel + ':SCAL'])
+            offset = float(proposed[channel + ':OFFS'])
+            probe = float(proposed[channel + ':PROB'])
+            if not (-4.88 * scale - offset) * probe <= float(value) <= (4.842 * scale - offset) * probe:
+                raise RuntimeError('SCPI -222: explicit trigger voltage is outside ADC range')
+        self.settings[key] = value
+        if key.endswith(':DISP') and value == '0' and self.settings['TRIG:EDGE:SOUR'] == key[:-5]:
+            self.settings['TRIG:EDGE:SOUR'] = 'CHAN2' if key.startswith('CHAN1') else 'CHAN1'
+        if command == self.fail_command:
+            self.fail_command = None
+            raise TimeoutError('simulated lost acknowledgement after applying setting')
+
+
+class LiveScopeTests(unittest.TestCase):
+    def make_device(self, directory, scope):
+        args = SimpleNamespace(output=Path(directory), channel=2, coupling='AC',
+                               scale=2.5, offset=-4.25, trigger_level=-5.2, depth=262144)
+        return live.LiveScope(scope, args)
+
+    def test_restores_interleave_after_channels_and_depth(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope = FakeScope()
+            device = self.make_device(directory, scope)
+            device.prepare()
+            before_restore = len(scope.commands)
+            device.restore()
+            for key, value in scope.original.items():
+                self.assertEqual(value, scope.settings[key], key)
+            commands = scope.commands[before_restore:]
+            self.assertEqual('STOP', commands[0])
+            self.assertLess(commands.index('CHAN2:DISP 0'), commands.index('ACQ:INT 1'))
+            self.assertLess(commands.index('ACQ:MDEP 524288'), commands.index('ACQ:INT 1'))
+            self.assertLess(commands.index('CHAN1:DISP 1'), commands.index('TRIG:EDGE:SOUR CHAN1'))
+            self.assertLess(commands.index('TRIG:EDGE:SOUR CHAN1'), commands.index('TRIG:EDGE:LEV 18'))
+            self.assertEqual('RUN', commands[-1])
+            self.assertTrue(device.restored)
+            saved = json.loads((Path(directory)/'original-settings.json').read_text())
+            self.assertEqual(scope.original, saved['settings'])
+
+    def test_partial_prepare_restores_setting_even_after_lost_ack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope = FakeScope(state='STOP', fail_command='CHAN2:OFFS -4.25')
+            device = self.make_device(directory, scope)
+            with self.assertRaises(TimeoutError): device.prepare()
+            self.assertEqual('-4.25', scope.settings['CHAN2:OFFS'])
+            self.assertEqual('CHAN2', scope.settings['TRIG:EDGE:SOUR'])
+            self.assertNotIn('TRIG:EDGE:SOUR', device.modified)
+            self.assertNotIn('TRIG:EDGE:LEV', device.modified)
+            # Changing the active channel/frontend can adjust its trigger implicitly,
+            # even before prepare reaches the explicit source/level commands.
+            scope.settings['TRIG:EDGE:LEV'] = '1.5'
+            device.restore()
+            for key, value in scope.original.items():
+                self.assertEqual(value, scope.settings[key], key)
+            self.assertNotIn('RUN', scope.commands)
+            self.assertTrue(device.restored)
+
+    def test_rejects_other_instrument_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope = FakeScope()
+            device = self.make_device(directory, scope)
+            with patch.object(scope, 'line', return_value='OtherScope'):
+                with self.assertRaises(ValueError): device.prepare()
+            device.restore()
+            self.assertEqual([], scope.commands)
+
+    def test_stop_command_and_parent_eof_both_release_owner(self):
+        for text in ('  stop  \nignored\n', '', 'unknown command\n'):
+            with self.subTest(text=text):
+                stop = threading.Event()
+                with patch.object(live.sys, 'stdin', io.StringIO(text)):
+                    live.listen_stop(stop)
+                self.assertTrue(stop.is_set())
+
+
+class FailingSink(io.StringIO):
+    def __init__(self, operation, error):
+        super().__init__()
+        self.operation, self.error = operation, error
+
+    def write(self, text):
+        if self.operation == 'write': raise self.error
+        return super().write(text)
+
+    def flush(self):
+        if self.operation == 'flush': raise self.error
+        return super().flush()
+
+
+class EventOutputTests(unittest.TestCase):
+    def test_healthy_sinks_receive_same_event(self):
+        stdout, log = io.StringIO(), io.StringIO()
+        with patch.object(live.sys, 'stdout', stdout):
+            self.assertTrue(live.publish_event('status', log, message='Restoring settings'))
+        emitted, saved = json.loads(stdout.getvalue()), json.loads(log.getvalue())
+        self.assertEqual(emitted, saved)
+        self.assertEqual('status', saved['type'])
+        self.assertEqual('Restoring settings', saved['message'])
+        self.assertIn('timestamp', saved)
+
+    def test_closed_parent_stdout_preserves_disk_log_without_raising(self):
+        for operation in ('write', 'flush'):
+            for error in (BrokenPipeError('parent gone'), ValueError('closed stream')):
+                with self.subTest(operation=operation, error=type(error).__name__):
+                    log = io.StringIO()
+                    stdout = FailingSink(operation, error)
+                    with patch.object(live.sys, 'stdout', stdout):
+                        self.assertFalse(live.publish_event('status', log, message='Restoring settings'))
+                    self.assertEqual('Restoring settings', json.loads(log.getvalue())['message'])
+
+    def test_disk_log_failure_preserves_parent_event_without_raising(self):
+        for operation in ('write', 'flush'):
+            for error in (OSError('disk full'), ValueError('closed stream')):
+                with self.subTest(operation=operation, error=type(error).__name__):
+                    stdout = io.StringIO()
+                    log = FailingSink(operation, error)
+                    with patch.object(live.sys, 'stdout', stdout):
+                        self.assertFalse(live.publish_event('stopped', log, restored=True))
+                    self.assertTrue(json.loads(stdout.getvalue())['restored'])
+
+    def test_both_failed_sinks_do_not_interrupt_cleanup(self):
+        stdout = FailingSink('write', BrokenPipeError('parent gone'))
+        log = FailingSink('write', OSError('disk full'))
+        with patch.object(live.sys, 'stdout', stdout):
+            self.assertFalse(live.publish_event('status', log, message='Restoring settings'))
+
+
+class FakeProcess:
+    def __init__(self):
+        self.stdin, self.stdout, self.stderr = io.StringIO(), io.StringIO(), io.StringIO()
+        self.returncode = None
+    def poll(self): return self.returncode
+    def wait(self, timeout=None): self.returncode = 0; return 0
+
+
+class HeldThread:
+    instances = []
+    def __init__(self, target, args=(), **kwargs):
+        self.target, self.args = target, args
+        self.instances.append(self)
+    def start(self): pass
+    def run(self): self.target(*self.args)
+
+
+class DecoderQueueTests(unittest.TestCase):
+    def setUp(self):
+        HeldThread.instances = []
+        self.processes, self.events = [], []
+        def popen(*args, **kwargs):
+            process = FakeProcess()
+            self.processes.append(process)
+            return process
+        self.patches = [patch('subprocess.Popen', side_effect=popen),
+                        patch.object(live.threading, 'Thread', HeldThread)]
+        for item in self.patches: item.start()
+        self.decoder = live.DecoderQueue('test-decoder', lambda kind, **data: self.events.append((kind, data)))
+    def tearDown(self):
+        self.decoder.close()
+        for item in reversed(self.patches): item.stop()
+    def job(self, sequence=1):
+        return dict(path='capture.f32', sequence=sequence, sample_rate_hz=100e6, received_utc='test')
+
+    def test_bounded_queue_defers_without_sending_fifth_job(self):
+        for sequence in range(4): self.assertTrue(self.decoder.submit(self.job(sequence)))
+        self.assertFalse(self.decoder.submit(self.job(4)))
+        sent = [json.loads(line) for line in self.processes[0].stdin.getvalue().splitlines()]
+        self.assertEqual(list(range(4)), [job['sequence'] for job in sent])
+        self.assertEqual(4, self.decoder.pending)
+        self.assertEqual(1, self.decoder.deferred)
+
+    def test_only_complete_crc_valid_result_increments_valid_count(self):
+        variants = [dict(header_crc_ok=True, payload_crc_ok=False, payload_decoded=False),
+                    dict(header_crc_ok=True, payload_crc_ok=True, payload_decoded=False),
+                    dict(header_crc_ok=True, payload_crc_ok=True, payload_decoded=True)]
+        for sequence, result in enumerate(variants):
+            self.decoder.submit(self.job(sequence))
+            self.decoder.results.put(dict(type='beacon', result=result, sequence=sequence))
+        self.decoder.poll()
+        self.assertEqual(3, self.decoder.headers)
+        self.assertEqual(1, self.decoder.valid)
+        self.assertEqual(0, self.decoder.pending)
+
+    def test_dead_worker_restarts_and_old_reader_cannot_inject_new_results(self):
+        old_results = self.decoder.results
+        old_reader = HeldThread.instances[0]
+        old_reader.args[0].write('{"type":"beacon","sequence":999,"result":{}}\n')
+        old_reader.args[0].seek(0)
+        self.decoder.submit(self.job())
+        self.processes[0].returncode = 1
+        self.decoder.poll()
+        self.assertEqual(2, len(self.processes))
+        self.assertEqual(0, self.decoder.pending)
+        self.assertEqual(1, self.decoder.deferred)
+        old_reader.run()  # A delayed reader completes after the replacement starts.
+        self.assertTrue(self.decoder.results.empty())
+        self.assertEqual(999, old_results.get_nowait()['sequence'])
+        self.assertTrue(any(kind == 'error' for kind, _ in self.events))
+
+    def test_worker_that_never_becomes_ready_is_restarted(self):
+        self.decoder.submit(self.job())
+        with patch.object(live.time, 'monotonic', return_value=self.decoder.start_at + 31):
+            self.decoder.poll()
+        self.assertEqual(2, len(self.processes))
+        self.assertEqual(1, self.decoder.deferred)
+        self.assertEqual(0, self.decoder.pending)
+        self.assertTrue(any(kind == 'error' for kind, _ in self.events))
+
+
+if __name__ == '__main__': unittest.main()

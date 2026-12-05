@@ -1,4 +1,33 @@
-PLC PHY header decoder
+PLC PHY header and full Beacon decoders
+
+Full Beacon decoding and live monitoring (5 December 2026)
+  python plc_poc/decode_beacon.py --input capture.f32 --sample-rate 100000000 --decoder-dir ../hpgp-emis-rx --highpass-hz 1800000 --json-output capture.beacon.json
+
+decode_beacon.py returns valid_beacon only after header CRC24, payload CRC32,
+six complete OFDM symbols and the Beacon payload structure all validate.
+Only then are Network ID, source TEI, management entries and payload bytes
+published. This does not decode SLAC or ISO 15118 application messages.
+Exit 0 means a verified full Beacon; exit 1 means anything else.
+
+The default --payload-cpo auto first uses the original payload phase tracking.
+If a complete Beacon has a valid header but fails payload decoding, it makes
+one independent retry using the preamble phase estimate without the noisy
+per-symbol CP updates. Each attempt starts with untouched samples and fresh
+receiver state; neither retry relaxes either checksum. --payload-cpo tracking
+selects the original baseline and --payload-cpo preamble selects the alternate.
+JSON records decode_attempt_count, decode_attempts and the selected mode.
+
+live_session.py runs capture and a persistent decoder subprocess concurrently.
+It emits JSONL, accepts STOP on stdin and restores the original scope settings.
+The queue is bounded to four jobs; all raw captures are saved even when work
+is deferred. See PLC-EXPERIMENT.txt for the Windows live panel, prerequisites,
+tested acquisition settings, saved sessions and the measured comparisons.
+
+Full Beacon tests:
+  python plc_poc/test_decode_beacon.py --decoder-dir ../hpgp-emis-rx --report build/beacon-validation.json
+  python -m unittest discover -s plc_poc -p test_live_session.py
+
+The remaining sections describe the separate header-only decode_capture.py.
 
 Setup (Python 3.12 used during validation):
   python -m pip install -r plc_poc/requirements.txt

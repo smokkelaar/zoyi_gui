@@ -11,7 +11,9 @@ To build the application and run the test together:
 
 BUILD defaults to build/plc-poc; override it on the make command line if needed.
 The test uses the real MainWindow capture handler and does not show a window.
-It does not run an event loop or connect to a device. Settings are isolated in
+It processes GUI events while testing a fake Python backend, but does not
+connect to a device. Serial commands are disconnected from the actual worker
+before the subprocess tests begin. Settings are isolated in
 an automatically removed temporary directory. Synthetic capture files use
 reserved sequence numbers 2147483600 and above in the normal capture folder;
 only files created by this invocation with those names are removed afterwards.
@@ -23,5 +25,14 @@ sequence deduplication, high-pass choice/CLI snapshot while retaining unfiltered
 samples, Beacon/header decoder snapshot selection and dual-CRC success summary,
 rejecting running/decimated captures, and preserving
 all nine recordings while the decoder queue is limited to eight entries.
-The decoder is held logically busy during this test; Python and hardware
-are not needed. Real RF reception and the decoder are tested separately.
+For live monitoring it also checks fragmented, malformed and oversized JSONL,
+CRC-gated network fields, the 100-row history, the exact port/channel arguments,
+exclusive serial handoff, graceful STOP over stdin, reconnect only after both
+restoration confirmation and process exit, failed restoration, cancelled
+handoff, missing Python, and waiting for restoration when closing the window.
+Pending decode rows become Saved for later on finish, preserving completed
+results and recording deferral in the row details.
+The live tests require python on PATH. The fake backend uses only Python's
+standard library and never opens a serial port. No actual decoder, RF signal
+or hardware is needed; real reception and decoder correctness are tested
+separately. The manual decoder remains logically busy during capture tests.
