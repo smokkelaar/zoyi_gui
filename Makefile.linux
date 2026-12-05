@@ -36,7 +36,7 @@ SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
 OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
 MOC_HEADERS := core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
-               ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h
+               ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h ui/netscannerpanel.h
 MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
 
 all: $(TARGET)

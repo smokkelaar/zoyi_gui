@@ -51,6 +51,7 @@
 #include <QMetaType>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include "netscannerpanel.h"
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -148,6 +149,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         m_deviceAct = menu->addAction(tr("Device..."), this, &MainWindow::showDeviceInfo);
         auto *plcAct = menu->addAction(tr("PLC / SLAC / ISO 15118 (experimental)..."));
         connect(plcAct, &QAction::triggered, this, &MainWindow::showPlcPanel);
+        menu->addAction(tr("NET scanner (1h scope / 24h PC)..."), this, &MainWindow::showNetPanel);
         m_calAct = menu->addAction(tr("Scope calibration guide..."), this, [this] {
             m_cal->show();
             m_cal->raise();
@@ -299,6 +301,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_analysisDock->setWidget(m_analysis);
     addDockWidget(Qt::RightDockWidgetArea, m_analysisDock);
     m_analysisDock->hide();
+    buildNetPanel();
     m_plcDock = new QDockWidget(tr("PLC / SLAC / ISO 15118 (experimental)"), this);
     m_plcDock->setObjectName(QStringLiteral("plcPocDock"));
     m_plcDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea
@@ -949,6 +952,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_netActive) { m_netCloseAfter = true; stopNet(); event->ignore(); return; }
     if (m_plcReplayActive) {
         m_plcReplayCloseAfter = true;
         stopPlcReplay();
@@ -1113,7 +1117,7 @@ MainWindow::~MainWindow()
 
 void MainWindow::autoConnect()
 {
-    if (m_plcLiveActive || m_online || m_userClose || !m_autoReAct->isChecked()) {
+    if (m_plcLiveActive || (m_netActive && m_netSerial) || m_online || m_userClose || !m_autoReAct->isChecked()) {
         m_reTimer->stop();
         return;
     }
@@ -1165,7 +1169,7 @@ void MainWindow::refreshPorts()
 
 void MainWindow::toggleConnect()
 {
-    if (m_plcLiveActive) return;
+    if (m_plcLiveActive || (m_netActive && m_netSerial)) return;
     if (m_online) {
         m_userClose = true;
         m_reTimer->stop();
@@ -1183,7 +1187,7 @@ void MainWindow::toggleConnect()
 
 void MainWindow::onOpened(const QString &port)
 {
-    if (m_plcLiveActive) {
+    if (m_plcLiveActive || (m_netActive && m_netSerial)) {
         // A delayed open must never race the live backend for ownership.
         emit wantPumpStop();
         emit wantClose();
@@ -1279,7 +1283,7 @@ void MainWindow::onClosed()
     m_menus->reset();
     m_menusAct->setEnabled(false);
     m_capsShown.clear();
-    if (!m_plcLiveActive && !m_userClose && m_autoReAct->isChecked())
+    if (!m_plcLiveActive && !(m_netActive && m_netSerial) && !m_userClose && m_autoReAct->isChecked())
         m_reTimer->start();
     if (m_quitting)
         QTimer::singleShot(0, this, &QWidget::close);
@@ -1300,6 +1304,14 @@ void MainWindow::onClosed()
             else m_plcLiveProcess->start();
         }
     }
+    if (m_netActive && m_netSerial) {
+        updateNetControls();
+        if (m_netWaiting) {
+            m_netWaiting = false;
+            if (m_net->stopping()) m_net->cancelPending();
+            else m_net->launch(m_netProgram, m_netArguments, m_netWorkingDirectory);
+        }
+    }
 }
 
 void MainWindow::updateVoltageView()
@@ -1318,7 +1330,7 @@ void MainWindow::requestVoltageOptimization(int channel)
         statusBar()->showMessage(tr("Wait for the current Optimize capture to finish."), 5000);
         return;
     }
-    if (!m_online || m_meterMode != QLatin1String("SCOP") || m_plcLiveActive || m_modeSwitching
+    if (!m_online || m_meterMode != QLatin1String("SCOP") || m_plcLiveActive || (m_netActive && m_netSerial) || m_modeSwitching
         || (m_cal && (m_cal->isVisible() || m_cal->restoring()))) {
         statusBar()->showMessage(tr("Optimize needs an idle control connection in Scope mode."), 6000);
         return;
@@ -1449,7 +1461,7 @@ void MainWindow::onAcqStatus(const QString &stat)
 void MainWindow::onFailed(const QString &what)
 {
     cancelVoltageOptimizations();
-    if (m_plcLiveActive) return;
+    if (m_plcLiveActive || (m_netActive && m_netSerial)) return;
     setChipState(QStringLiteral("wait"), tr("ERROR"));
     setLinkChip(QStringLiteral("#f87171"), tr("link error"));
     const QString w = what.toLower();
@@ -1471,7 +1483,7 @@ void MainWindow::onFailed(const QString &what)
 
 void MainWindow::onPumpReply(int tag, const QString &text, const QByteArray &raw)
 {
-    if (m_plcLiveActive) return;
+    if (m_plcLiveActive || (m_netActive && m_netSerial)) return;
     if (tag == 1) {
         saveScreenshot(raw);
     } else if (tag == 2) {
@@ -1581,7 +1593,7 @@ void MainWindow::onPumpReply(int tag, const QString &text, const QByteArray &raw
 
 void MainWindow::onCaps(const DeviceCaps &caps)
 {
-    if (m_plcLiveActive) return;
+    if (m_plcLiveActive || (m_netActive && m_netSerial)) return;
     m_analysis->setAvailable(caps.spec, caps.bode, caps.bodeCtl);
     const auto has = [&caps](const char *kind) { return caps.data.contains(QLatin1String(kind)); };
     m_menus->setAvailable(has("CONT"), has("MENU"), has("LOOKS"));
@@ -1788,7 +1800,7 @@ QStringList MainWindow::plcReplayArguments(const QString &appDir, const QString 
 
 void MainWindow::startPlcReplay()
 {
-    if (m_plcLiveActive || m_plcReplayActive) return;
+    if (m_plcLiveActive || m_plcReplayActive || m_netActive) return;
     const QString input = QFileDialog::getOpenFileName(this, tr("Open PLC / HLC packet capture"),
         QSettings().value(QStringLiteral("plc/replayDirectory"), plcCaptureDirectory()).toString(),
         tr("Packet captures and event logs (*.pcap *.pcapng *.jsonl);;All files (*)"));
@@ -1799,7 +1811,7 @@ void MainWindow::startPlcReplay()
 
 void MainWindow::startPlcReplayFile(const QString &input, bool demo)
 {
-    if (m_plcLiveActive || m_plcReplayActive) return;
+    if (m_plcLiveActive || m_plcReplayActive || m_netActive) return;
     const QString appDir = QCoreApplication::applicationDirPath();
     if (!QFileInfo::exists(QDir(appDir).filePath(QStringLiteral("plc_poc/replay_session.py"))) || !QFileInfo::exists(input)) {
         m_plcLiveStatus->setText(tr("Capture reader or input file missing. Keep the plc_poc folder beside zoyi_gui.exe."));
@@ -1819,7 +1831,7 @@ void MainWindow::startPlcReplayFile(const QString &input, bool demo)
 
 void MainWindow::beginPlcReplay(const QString &program, const QStringList &arguments)
 {
-    if (m_plcLiveActive || m_plcReplayActive) return;
+    if (m_plcLiveActive || m_plcReplayActive || m_netActive) return;
     m_plcReplayActive = true;
     m_plcReplayStopping = m_plcReplayCloseAfter = m_plcReplaySawStopped = false;
     m_plcProtocolDemo = arguments.contains(QStringLiteral("--demo"));
@@ -1876,7 +1888,7 @@ void MainWindow::finishPlcReplay(bool completed)
 
 void MainWindow::startPlcLive()
 {
-    if (m_plcLiveActive || m_plcReplayActive) return;
+    if (m_plcLiveActive || m_plcReplayActive || m_netActive) return;
     if (m_voltageOptimization[0].pending || m_voltageOptimization[1].pending) {
         m_plcLiveStatus->setText(tr("Wait for Optimize to finish before starting live monitoring."));
         return;
@@ -1908,7 +1920,7 @@ void MainWindow::startPlcLive()
 
 void MainWindow::beginPlcLive(const QString &program, const QStringList &arguments, const QString &port)
 {
-    if (m_plcLiveActive || m_plcReplayActive) return;
+    if (m_plcLiveActive || m_plcReplayActive || m_netActive) return;
     m_plcLivePort = port;
     m_plcLiveReconnect = m_online;
     m_plcLiveActive = m_plcLiveWaitingForClose = true;
@@ -1952,7 +1964,7 @@ void MainWindow::beginPlcLive(const QString &program, const QStringList &argumen
 void MainWindow::updatePlcLiveControls()
 {
     const bool active = m_plcLiveActive;
-    const bool busy = active || m_plcReplayActive;
+    const bool busy = active || m_plcReplayActive || m_netActive;
     m_plcLiveStart->setEnabled(!busy);
     m_plcReplay->setEnabled(!busy);
     m_plcDemo->setEnabled(!busy);
@@ -1972,6 +1984,7 @@ void MainWindow::updatePlcLiveControls()
         setChipState(QStringLiteral("wait"), tr("PLC LIVE"));
         setLinkChip(QStringLiteral("#fbbf24"), tr("%1: live monitor").arg(m_plcLivePort));
     }
+    updateNetControls();
 }
 
 void MainWindow::stopPlcLive()
@@ -2291,7 +2304,7 @@ void MainWindow::startNextPlcDecode()
 
 void MainWindow::handlePlcRecord(const WaveFrame &rec)
 {
-    if (m_plcLiveActive || !m_plcNext || (!m_plcNext->isChecked() && !m_plcContinuous->isChecked()) || rec.running || !rec.full)
+    if (m_plcLiveActive || m_netActive || !m_plcNext || (!m_plcNext->isChecked() && !m_plcContinuous->isChecked()) || rec.running || !rec.full)
         return;
     const int channel = m_plcChannel->currentData().toInt();
     if (rec.seq < 0 || rec.seq == m_plcLastSequence[channel]) return;
@@ -2488,6 +2501,7 @@ void MainWindow::onScpiError(const QString &err)
 
 void MainWindow::sendManual()
 {
+    if (m_plcLiveActive || (m_netActive && m_netSerial)) return;
     const QString cmd = m_input->text().trimmed();
     if (cmd.isEmpty())
         return;

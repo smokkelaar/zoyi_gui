@@ -6,3 +6,5 @@ zoyi_gui
 zoyi_gui.exe
 *.log
 .DS_Store
+__pycache__/
+*.py[cod]

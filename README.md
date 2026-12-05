@@ -1,5 +1,16 @@
 # ZOYI ZT703S / ZT706S desktop app
 
+This fork also includes **NET scanner (1h scope / 24h PC)** under the More menu.
+It receives raw scope samples and shows low-frequency amplitude modulation,
+frequency modulation and residual-voltage spectra, with a highlighted 3–4 Hz
+band, touch zoom, history and up to 24 hours of CSV/spectrum logging. Keep the
+`net_scanner` and `plc_poc` folders beside the executable and install NumPy and
+pyserial. A labelled synthetic demo works without hardware. The corresponding
+ZT703S NET1 firmware provides a separate one-hour recorder on the scope.
+See [NET setup, measurements and limitations](net_scanner/README.md). Real mains
+measurements require a suitable isolated interface; never connect a direct BNC
+cable to mains. Hardware endurance and adapter response remain unvalidated.
+
 This fork adds experimental live PLC recording and Beacon decoding. Connect
 the scope, open **More > PLC / HPGP decoder (experimental)**, choose the physical
 input (CH2 for the tested setup), and press **Start live Beacons**. The app
@@ -7,8 +18,10 @@ temporarily hands its USB connection to the capture backend. **Stop and restore*
 restores the scope settings before reconnecting the waveform view. See
 [the tested capture workflow](plc_poc/PLC-EXPERIMENT.txt) and
 [decoder setup and validation](plc_poc/DECODER.txt). Complete Beacon fields
-are shown only after both header CRC24 and payload CRC32 pass. ISO 15118
-application messages are not decoded. The latest 100 captures have receipt
+are shown only after both header CRC24 and payload CRC32 pass. Beacons alone
+do not contain ISO 15118 application messages; those require recovered link
+payloads and the separate SLAC/SDP/TCP/V2GTP/EXI pipeline below.
+The latest 100 captures have receipt
 timestamps, verification results and inspectable details; all raw files remain
 in `Documents/Zoyi PLC PoC captures/live_*`, including captures deferred by the
 bounded decoder queue. Live monitoring needs PLC-CAP1 firmware with the

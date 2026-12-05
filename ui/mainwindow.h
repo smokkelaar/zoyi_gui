@@ -132,6 +132,18 @@ private:
     void saveScreenshot(const QByteArray &bmp);
     void handlePlcRecord(const WaveFrame &rec);
     void showPlcPanel();
+    void buildNetPanel();
+    void showNetPanel();
+    void startNet(bool synthetic);
+    void beginNet(const QString &program, const QStringList &arguments, const QString &port, bool synthetic, const QString &output);
+    void stopNet();
+    void finishNet(bool restored);
+    void updateNetControls();
+    class NetScannerPanel *m_net = nullptr;
+    class QDockWidget *m_netDock = nullptr;
+    bool m_netActive = false, m_netSerial = false, m_netWaiting = false, m_netCloseAfter = false, m_netReconnect = false;
+    QString m_netPort, m_netProgram, m_netWorkingDirectory;
+    QStringList m_netArguments;
     void startNextPlcDecode();
     void updatePlcStatus();
     QString plcCaptureDirectory() const;
