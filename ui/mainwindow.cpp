@@ -705,6 +705,50 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     // the ground tag drags go through the pump (set + read-back barrier).
     connect(m_pump, &FramePump::stateChanged, m_controls, &ControlDock::setState);
     connect(m_controls, &ControlDock::channelValue, m_pump, &FramePump::setChannelValue);
+    connect(m_controls, &ControlDock::optimizeRequested, this, &MainWindow::requestVoltageOptimization);
+    connect(this, &MainWindow::wantVoltageOptimization, m_pump, &FramePump::optimizeChannelVoltage);
+    connect(m_controls, &ControlDock::resetZoomRequested, this, [this](int channel) {
+        m_view->resetVerticalView(channel - 1);
+    });
+    connect(m_view, &WaveView::verticalViewChanged, this, &MainWindow::updateVoltageView);
+    for (int c = 0; c < 2; ++c) {
+        auto &pending = m_voltageOptimization[c];
+        pending.deadline = new QTimer(this);
+        pending.deadline->setSingleShot(true);
+        connect(pending.deadline, &QTimer::timeout, this, [this, c] {
+            auto &p = m_voltageOptimization[c];
+            if (!p.pending) return;
+            p.pending = false;
+            m_controls->setOptimizePending(c + 1, false);
+            statusBar()->showMessage(p.confirmed
+                ? tr("Optimize: range applied, but no new matching capture yet. Display zoom kept; use Arm or 1:1.")
+                : tr("Optimize did not finish. Display zoom kept; check the connection."), 10000);
+        });
+    }
+    connect(m_pump, &FramePump::voltageOptimized, this,
+            [this](int channel, bool success, double scale, double offset, const QString &message, int baselineSequence) {
+        if (channel < 1 || channel > 2) return;
+        auto &pending = m_voltageOptimization[channel - 1];
+        if (!pending.pending) return;
+        onTraffic(QStringLiteral(". Optimize %1: %2").arg(theme::channelName(channel - 1), message));
+        if (!success) {
+            pending.pending = false;
+            pending.deadline->stop();
+            m_controls->setOptimizePending(channel, false);
+            statusBar()->showMessage(tr("Optimize: %1. Display zoom kept.").arg(message), 9000);
+            return;
+        }
+        if (pending.confirmed) return;
+        pending.confirmed = true;
+        pending.previousSequence = qMax(pending.previousSequence, baselineSequence);
+        pending.scale = scale;
+        pending.offset = offset;
+        pending.deadline->start(10000);
+        if (pending.single) emit wantArm(); // Improve a held trace with one new acquisition.
+        statusBar()->showMessage(tr("Optimize: %1. Waiting for a new capture...").arg(message), 10000);
+    });
+    connect(m_pump, &FramePump::frame, this, &MainWindow::checkVoltageOptimizationFrame);
+    connect(m_pump, &FramePump::record, this, &MainWindow::checkVoltageOptimizationFrame);
     // Trigger: dock + level tag drag -> pump; model -> view + status bar.
     connect(m_controls, &ControlDock::triggerValue, m_pump, &FramePump::setTriggerValue);
     connect(m_controls, &ControlDock::trigAlignChanged, m_pump, &FramePump::setTrigAlign);
@@ -1110,6 +1154,7 @@ void MainWindow::onOpened(const QString &port)
 
 void MainWindow::onClosed()
 {
+    cancelVoltageOptimizations();
     m_online = false;
     m_idn.clear();
     m_capsModel.clear();
@@ -1175,6 +1220,77 @@ void MainWindow::onClosed()
             if (m_plcLiveStopping) finishPlcLive(true);
             else m_plcLiveProcess->start();
         }
+    }
+}
+
+void MainWindow::updateVoltageView()
+{
+    for (int c = 0; c < 2; ++c) {
+        double scale = 0.0, offset = 0.0;
+        if (m_view->channelMap(c, scale, offset))
+            m_controls->setVoltageView(c + 1, scale, m_view->verticalZoom(c));
+    }
+}
+
+void MainWindow::requestVoltageOptimization(int channel)
+{
+    if (channel < 1 || channel > 2) return;
+    if (m_voltageOptimization[0].pending || m_voltageOptimization[1].pending) {
+        statusBar()->showMessage(tr("Wait for the current Optimize capture to finish."), 5000);
+        return;
+    }
+    if (!m_online || m_meterMode != QLatin1String("SCOP") || m_plcLiveActive || m_modeSwitching
+        || (m_cal && (m_cal->isVisible() || m_cal->restoring()))) {
+        statusBar()->showMessage(tr("Optimize needs an idle control connection in Scope mode."), 6000);
+        return;
+    }
+    double minimum = 0.0, maximum = 0.0;
+    if (!m_view->displayedVoltageBounds(channel - 1, minimum, maximum)) {
+        statusBar()->showMessage(tr("Optimize: no visible channel data yet."), 5000);
+        return;
+    }
+    auto &pending = m_voltageOptimization[channel - 1];
+    pending.pending = true;
+    pending.confirmed = false;
+    pending.single = !m_acqRunning;
+    pending.previousSequence = m_view->frame().seq;
+    pending.deadline->start(15000);
+    m_controls->setOptimizePending(channel, true);
+    statusBar()->showMessage(tr("Optimizing %1 for the visible voltage range...").arg(theme::channelName(channel - 1)), 15000);
+    emit wantVoltageOptimization(channel, minimum, maximum);
+}
+
+void MainWindow::checkVoltageOptimizationFrame(const WaveFrame &frame)
+{
+    // Held samples can be redrawn using new settings without being reacquired.
+    // Require a new sequence as well as read-back settings before removing zoom.
+    if (frame.settled && m_view->hasFrame() && m_view->frame().seq == frame.seq) {
+        for (int c = 0; c < 2; ++c) {
+            auto &p = m_voltageOptimization[c];
+            const auto &cf = frame.ch[c];
+            if (!p.pending || !p.confirmed || frame.seq < 0 || frame.seq <= p.previousSequence || !cf.valid) continue;
+            if (!std::isfinite(cf.vdiv) || cf.vdiv <= 0.0 || !std::isfinite(cf.offs)) continue;
+            // PRE includes analogue calibration; nominal V/div and PRE-derived
+            // V/div differ slightly (about 1.7% on the measured ZT703S).
+            if (std::abs(cf.vdiv - p.scale) > p.scale * .05
+                || std::abs(cf.offs - p.offset) > p.scale * .11) continue;
+            p.pending = false;
+            p.deadline->stop();
+            m_controls->setOptimizePending(c + 1, false);
+            m_view->resetVerticalView(c);
+            statusBar()->showMessage(tr("%1 optimized: new capture at %2/div.").arg(theme::channelName(c), fmt::volts(p.scale)), 7000);
+        }
+    }
+    updateVoltageView();
+}
+
+void MainWindow::cancelVoltageOptimizations()
+{
+    for (int c = 0; c < 2; ++c) {
+        auto &p = m_voltageOptimization[c];
+        p.pending = false;
+        if (p.deadline) p.deadline->stop();
+        m_controls->setOptimizePending(c + 1, false);
     }
 }
 
@@ -1253,6 +1369,7 @@ void MainWindow::onAcqStatus(const QString &stat)
 
 void MainWindow::onFailed(const QString &what)
 {
+    cancelVoltageOptimizations();
     if (m_plcLiveActive) return;
     setChipState(QStringLiteral("wait"), tr("ERROR"));
     setLinkChip(QStringLiteral("#f87171"), tr("link error"));
@@ -1587,6 +1704,10 @@ QStringList MainWindow::plcLiveArguments(const QString &appDir, const QString &p
 void MainWindow::startPlcLive()
 {
     if (m_plcLiveActive) return;
+    if (m_voltageOptimization[0].pending || m_voltageOptimization[1].pending) {
+        m_plcLiveStatus->setText(tr("Wait for Optimize to finish before starting live monitoring."));
+        return;
+    }
     if (!m_online || m_port.isEmpty()) {
         m_plcLiveStatus->setText(tr("Connect the scope first so the live monitor can use that exact USB port."));
         return;

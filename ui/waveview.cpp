@@ -20,6 +20,8 @@
 #include <QPolygonF>
 #include <QSettings>
 #include <QResizeEvent>
+#include <QTouchEvent>
+#include <QNativeGestureEvent>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -137,7 +139,10 @@ WaveView::WaveView(QWidget *parent)
     setMouseTracking(true);
     setCursor(Qt::CrossCursor);
     setAttribute(Qt::WA_AcceptTouchEvents);
-    grabGesture(Qt::PinchGesture);
+    // Handle raw contacts so a vertical pinch can be distinguished from a
+    // horizontal one. A Qt pinch recognizer would consume these same events.
+    setToolTip(tr("Spread fingers vertically to zoom voltage, horizontally to zoom time, or diagonally for both. "
+                  "Drag to pan. Voltage zoom only changes the display; use Optimize in V/div to adjust acquisition."));
 
     // Trace rendering: sin(x)/x reconstruction by default (what the scope
     // itself shows), plain polyline as an option; phosphor-style intensity
@@ -158,6 +163,8 @@ WaveView::WaveView(QWidget *parent)
         QAction *fade = m.addAction(tr("Intensity fade (persistence)"));
         QAction *inf = m.addAction(tr("Infinite persistence"));
         QAction *clr = m.addAction(tr("Clear persistence"));
+        QAction *resetVoltage = m.addAction(tr("Reset voltage view"));
+        resetVoltage->setEnabled(hasVerticalView());
         m.addSeparator();
         QMenu *avg = m.addMenu(tr("Average (PC)"));
         QList<QAction *> avgActs;
@@ -192,6 +199,9 @@ WaveView::WaveView(QWidget *parent)
         QSettings s3;
         if (picked == clean) {
             emit cleanViewToggled();
+            return;
+        } else if (picked == resetVoltage) {
+            resetVerticalView();
             return;
         } else if (picked == clr) {
             if (!m_phosphor.isNull())
@@ -309,8 +319,8 @@ void WaveView::drawXY(QPainter &p, const Grid &g)
     const int n = qMin(x.v.size(), y.v.size());
     QPainterPath path;
     for (int i = 0; i < n; ++i) {
-        const double px = cx + (x.v.at(i) + x.offs) / x.vdiv * div;
-        const double py = cy - (y.v.at(i) + y.offs) / y.vdiv * div;
+        const double px = cx + (x.v.at(i) + chanOffs(0)) / chanVdiv(0) * div;
+        const double py = cy - (y.v.at(i) + chanOffs(1)) / chanVdiv(1) * div;
         if (i == 0)
             path.moveTo(px, py);
         else
@@ -549,17 +559,91 @@ void WaveView::phosKeySave()
     }
 }
 
-double WaveView::chanVdiv(int c) const
+double WaveView::deviceVdiv(int c) const
 {
     const ChannelFrame &cf = m_frame.ch[c];
     return cf.vdiv > 0.0 ? cf.vdiv : cf.yinc * kCodesPerDiv;
 }
 
-double WaveView::chanOffs(int c) const
+double WaveView::deviceOffs(int c) const
 {
     if (m_tagDrag == c || m_tagHeld[c])
         return m_tagOffs[c];
     return m_frame.ch[c].offs;
+}
+
+double WaveView::chanVdiv(int c) const
+{
+    return deviceVdiv(c) / m_verticalZoom[c];
+}
+
+double WaveView::chanOffs(int c) const
+{
+    return deviceOffs(c) + m_verticalShift[c] * chanVdiv(c);
+}
+
+bool WaveView::displayedVoltageBounds(int c, double &minimum, double &maximum) const
+{
+    double vdiv, offs;
+    if (!channelMap(c, vdiv, offs) || !std::isfinite(vdiv) || !std::isfinite(offs)) return false;
+    minimum = -4.0 * vdiv - offs;
+    maximum = 4.0 * vdiv - offs;
+    return std::isfinite(minimum) && std::isfinite(maximum) && maximum > minimum;
+}
+
+double WaveView::verticalZoom(int c) const
+{
+    return c >= 0 && c < 2 ? m_verticalZoom[c] : 1.0;
+}
+
+bool WaveView::hasVerticalView(int channel) const
+{
+    for (int c = 0; c < 2; ++c)
+        if ((channel < 0 || channel == c) &&
+            (std::abs(m_verticalZoom[c] - 1.0) > 1e-10 || std::abs(m_verticalShift[c]) > 1e-10)) return true;
+    return false;
+}
+
+void WaveView::resetVerticalView(int channel)
+{
+    bool changed = false;
+    for (int c = 0; c < 2; ++c) {
+        if (channel >= 0 && channel != c) continue;
+        changed |= hasVerticalView(c);
+        m_verticalZoom[c] = 1.0;
+        m_verticalShift[c] = 0.0;
+    }
+    if (!changed) return;
+    m_liveDirty = true;
+    emit verticalViewChanged();
+    update();
+}
+
+void WaveView::verticalGesture(double scale, double previousY, double currentY)
+{
+    const Grid g = grid();
+    if (!m_have || g.h <= 0 || !std::isfinite(scale) || scale <= 0.0 ||
+        !std::isfinite(previousY) || !std::isfinite(currentY)) return;
+    const double cy = g.y + g.h / 2.0;
+    const double beforeDivs = (cy - previousY) / (g.h / 8.0);
+    const double afterDivs = (cy - currentY) / (g.h / 8.0);
+    bool changed = false;
+    for (int c = 0; c < 2; ++c) {
+        double oldVdiv, oldOffs;
+        if (!channelMap(c, oldVdiv, oldOffs) || !std::isfinite(oldVdiv) || !std::isfinite(oldOffs)) continue;
+        const double anchorV = beforeDivs * oldVdiv - oldOffs;
+        const double zoom = qBound(0.05, m_verticalZoom[c] * scale, 256.0);
+        const double vdiv = deviceVdiv(c) / zoom;
+        if (!std::isfinite(vdiv) || vdiv <= 0.0) continue;
+        const double shift = qBound(-1000000.0, afterDivs - (anchorV + deviceOffs(c)) / vdiv, 1000000.0);
+        changed |= zoom != m_verticalZoom[c] || shift != m_verticalShift[c];
+        m_verticalZoom[c] = zoom;
+        m_verticalShift[c] = shift;
+    }
+    if (!changed) return;
+    m_liveDirty = true;
+    emit verticalViewChanged();
+    update();
 }
 
 bool WaveView::channelMap(int c, double &vdiv, double &offs) const
@@ -568,7 +652,7 @@ bool WaveView::channelMap(int c, double &vdiv, double &offs) const
         return false;
     vdiv = chanVdiv(c);
     offs = chanOffs(c);
-    return vdiv > 0.0;
+    return vdiv > 0.0 && std::isfinite(vdiv) && std::isfinite(offs);
 }
 
 double WaveView::tagY(int c, const Grid &g) const
@@ -641,7 +725,7 @@ void WaveView::onRenderTick()
         // Ground tag preview ends once a frame shows the dragged offset.
         if (!m_tagHeld[c])
             continue;
-        const double vdiv = chanVdiv(c);
+        const double vdiv = deviceVdiv(c);
         if (m_tagLock[c].elapsed() > 1500
             || (vdiv > 0.0 && std::abs(m_frame.ch[c].offs - m_tagOffs[c]) < vdiv / 40.0)) {
             m_tagHeld[c] = false;
@@ -1236,31 +1320,94 @@ void WaveView::paintEvent(QPaintEvent *event)
 
 bool WaveView::event(QEvent *event)
 {
+    if (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate ||
+        event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel) {
+        auto *touch = static_cast<QTouchEvent *>(event);
+        if (event->type() == QEvent::TouchCancel) {
+            finishTouch();
+            event->accept();
+            return true;
+        }
+        QList<QPair<int, QPointF>> points;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        for (const auto &point : touch->points())
+            if (point.state() != QEventPoint::Released) points.append({point.id(), point.position()});
+#else
+        for (const auto &point : touch->touchPoints())
+            if (point.state() != Qt::TouchPointReleased) points.append({point.id(), point.pos()});
+#endif
+        if (event->type() == QEvent::TouchBegin) {
+            finishTouch();
+            m_touchSequence = true;
+        }
+        if (points.size() >= 2) {
+            // Stable IDs avoid jumps when a platform reorders its point list.
+            auto find = [&points](int id) {
+                for (int i = 0; i < points.size(); ++i) if (points[i].first == id) return i;
+                return -1;
+            };
+            const int a = find(m_touchIds[0]), b = find(m_touchIds[1]);
+            if (!m_touchPair || a < 0 || b < 0) {
+                m_touchIds[0] = points[0].first;
+                m_touchIds[1] = points[1].first;
+                beginTouchPair(points[0].second, points[1].second);
+            } else updateTouchPair(points[a].second, points[b].second);
+        } else if (points.size() == 1 && !m_touchPair) {
+            const QPointF pos = points[0].second;
+            if (event->type() == QEvent::TouchBegin) {
+                m_touchSingle = true;
+                QMouseEvent mouse(QEvent::MouseButtonPress, pos, mapToGlobal(pos.toPoint()), Qt::LeftButton, Qt::LeftButton, touch->modifiers());
+                mousePressEvent(&mouse);
+            } else if (m_touchSingle) {
+                QMouseEvent mouse(QEvent::MouseMove, pos, mapToGlobal(pos.toPoint()), Qt::NoButton, Qt::LeftButton, touch->modifiers());
+                mouseMoveEvent(&mouse);
+            }
+        }
+        if (event->type() == QEvent::TouchEnd || points.isEmpty()) {
+            if (m_touchSingle) {
+                QMouseEvent mouse(QEvent::MouseButtonRelease, m_mouse, mapToGlobal(m_mouse), Qt::LeftButton, Qt::NoButton, touch->modifiers());
+                mouseReleaseEvent(&mouse);
+            }
+            finishTouch();
+        }
+        event->accept(); // suppress synthesized mouse events for these contacts
+        return true;
+    }
+    if (event->type() == QEvent::NativeGesture) {
+        auto *gesture = static_cast<QNativeGestureEvent *>(event);
+        if (gesture->gestureType() == Qt::BeginNativeGesture) m_pinchAcc = 0.0;
+        if (gesture->gestureType() == Qt::ZoomNativeGesture && !m_touchSequence) {
+            const double scale = 1.0 + gesture->value();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            const QPointF pos = gesture->position();
+#else
+            const QPointF pos = gesture->localPos();
+#endif
+            verticalGesture(scale, pos.y(), pos.y());
+            horizontalPinch(scale, pos.x());
+            event->accept();
+            return true;
+        }
+        if (gesture->gestureType() == Qt::EndNativeGesture) m_pinchAcc = 0.0;
+    }
     if (event->type() == QEvent::Gesture) {
         auto *gestures = static_cast<QGestureEvent *>(event);
         auto *pinch = static_cast<QPinchGesture *>(gestures->gesture(Qt::PinchGesture));
         if (pinch) {
-            if (pinch->state() == Qt::GestureStarted)
+            if (pinch->state() == Qt::GestureStarted) {
                 m_pinchAcc = 0.0;
-            if (pinch->state() == Qt::GestureUpdated && m_have && m_span > 0.0) {
-                const double change = pinch->lastScaleFactor();
-                if (change > 0.0 && std::isfinite(change)) {
-                    // Convert the multiplicative pinch travel into the same
-                    // 1-2-5 timebase steps as the wheel. Accumulate small
-                    // touch updates and rate-limit device round trips.
-                    m_pinchAcc += std::log(change);
-                    constexpr double threshold = 0.20; // about a 22% pinch
-                    if (std::abs(m_pinchAcc) >= threshold
-                        && (!m_wheelStep.isValid() || m_wheelStep.elapsed() >= 150)) {
-                        const int dir = m_pinchAcc < 0.0 ? +1 : -1;
-                        m_pinchAcc += dir * threshold;
-                        m_wheelStep.restart();
-                        const Grid g = grid();
-                        const double frac = g.w > 0
-                            ? qBound(0.0, (pinch->centerPoint().x() - g.x) / g.w, 1.0)
-                            : 0.5;
-                        zoomAt(dir, frac);
-                    }
+                m_gestureTotalScale = 1.0;
+            }
+            if (!m_touchSequence && (pinch->state() == Qt::GestureStarted || pinch->state() == Qt::GestureUpdated)) {
+                const double total = pinch->totalScaleFactor();
+                if (total > 0.0 && std::isfinite(total)) {
+                    // lastScaleFactor is the previous value, not this event's
+                    // movement. A ratio of totals cannot keep zooming at rest.
+                    const double change = total / m_gestureTotalScale;
+                    horizontalPinch(change, pinch->centerPoint().x());
+                    verticalGesture(change, pinch->state() == Qt::GestureStarted ? pinch->centerPoint().y()
+                                                                                 : pinch->lastCenterPoint().y(), pinch->centerPoint().y());
+                    m_gestureTotalScale = total;
                 }
             }
             if (pinch->state() == Qt::GestureFinished || pinch->state() == Qt::GestureCanceled)
@@ -1270,6 +1417,82 @@ bool WaveView::event(QEvent *event)
         }
     }
     return QWidget::event(event);
+}
+
+void WaveView::horizontalPinch(double scale, double centerX)
+{
+    if (!m_have || m_span <= 0.0 || !std::isfinite(scale) || scale <= 0.0 || scale == 1.0) return;
+    const double change = std::log(scale);
+    if (m_pinchAcc != 0.0 && std::signbit(change) != std::signbit(m_pinchAcc)) m_pinchAcc = 0.0;
+    m_pinchAcc += change;
+    constexpr double threshold = 0.20;
+    if (std::abs(m_pinchAcc) < threshold || (m_wheelStep.isValid() && m_wheelStep.elapsed() < 150)) return;
+    const int dir = m_pinchAcc < 0.0 ? +1 : -1; // apart = in
+    m_pinchAcc += dir * threshold;
+    m_wheelStep.restart();
+    const Grid g = grid();
+    zoomAt(dir, g.w > 0 ? qBound(0.0, (centerX - g.x) / g.w, 1.0) : 0.5);
+}
+
+void WaveView::beginTouchPair(const QPointF &a, const QPointF &b)
+{
+    m_touchPair = true;
+    m_touchSingle = false;
+    m_touchHorizontalMoved = false;
+    m_dragging = m_trigDrag = false;
+    m_tagDrag = m_curDrag = -1;
+    m_pinchAcc = 0.0;
+    m_touchCenter = (a + b) / 2.0;
+    const double dx = std::abs(a.x() - b.x()), dy = std::abs(a.y() - b.y());
+    m_touchDistance = std::hypot(dx, dy);
+    m_touchAxes = dx > 1.5 * dy ? 1 : dy > 1.5 * dx ? 2 : 3;
+    setCursor(Qt::ClosedHandCursor);
+}
+
+void WaveView::updateTouchPair(const QPointF &a, const QPointF &b)
+{
+    const QPointF center = (a + b) / 2.0;
+    const double distance = std::hypot(a.x() - b.x(), a.y() - b.y());
+    // Near-coincident contacts cannot supply a stable scale. Re-anchor them.
+    const double scale = m_touchDistance >= 8.0 && distance >= 8.0 ? distance / m_touchDistance : 1.0;
+    // Translation always pans the voltage view; the pinch's axis determines
+    // whether its scale also changes. No vertical path emits hardware commands.
+    verticalGesture(m_touchAxes & 2 ? scale : 1.0, m_touchCenter.y(), center.y());
+    if (m_touchAxes & 1) horizontalPinch(scale, center.x());
+    const Grid g = grid();
+    if (g.w > 0 && m_have && !rollActive() && center.x() != m_touchCenter.x()) {
+        m_touchHorizontalMoved = true;
+        m_center -= (center.x() - m_touchCenter.x()) * m_span / g.w;
+        clampView();
+        if (m_frame.running) {
+            m_runShift = m_center - devCenter();
+            emitShift(false);
+        } else if (!m_deep && (!m_emitClock.isValid() || m_emitClock.elapsed() >= 80)) {
+            emit viewWindowChanged(m_center, m_span);
+            m_emitClock.restart();
+        }
+        m_liveDirty = true;
+        update();
+    }
+    m_touchDistance = distance;
+    m_touchCenter = center;
+}
+
+void WaveView::finishTouch()
+{
+    if (m_touchPair && m_touchHorizontalMoved && m_have) {
+        if (m_frame.running) emitShift(true);
+        else if (!m_deep) emit viewWindowChanged(m_center, m_span);
+    }
+    m_touchSequence = m_touchSingle = m_touchPair = false;
+    m_touchHorizontalMoved = false;
+    m_touchIds[0] = m_touchIds[1] = -1;
+    m_dragging = m_trigDrag = false;
+    m_tagDrag = m_curDrag = -1;
+    m_touchDistance = m_pinchAcc = 0.0;
+    setCursor(Qt::CrossCursor);
+    m_liveDirty = true;
+    update();
 }
 
 void WaveView::wheelEvent(QWheelEvent *event)
@@ -1527,7 +1750,7 @@ void WaveView::mousePressEvent(QMouseEvent *event)
     const int tag = event->button() == Qt::LeftButton && m_have ? tagAt(event->pos()) : -1;
     if (tag >= 0) {
         // Ground tag drag: vertical position of that channel.
-        m_tagOffs[tag] = chanOffs(tag);
+        m_tagOffs[tag] = deviceOffs(tag);
         m_tagDrag = tag;
         m_tagDirty = false;
         m_emitClock.restart();
@@ -1575,7 +1798,9 @@ void WaveView::mouseMoveEvent(QMouseEvent *event)
             const double cy = g.y + g.h / 2.0;
             double divs = (cy - event->pos().y()) / (g.h / 8.0);
             divs = qBound(-4.0, std::round(divs * 20.0) / 20.0, 4.0); // 1/20 div steps
-            const double off = divs * vdiv;
+            // Invert the local display transform before changing hardware.
+            const double rawOff = (divs - m_verticalShift[c]) * vdiv;
+            const double off = qBound(-4.0 * deviceVdiv(c), rawOff, 4.0 * deviceVdiv(c));
             if (off != m_tagOffs[c]) {
                 m_tagOffs[c] = off;
                 m_tagDirty = true;
@@ -1641,7 +1866,9 @@ void WaveView::mouseMoveEvent(QMouseEvent *event)
     if (m_dragging && !rollActive()) {
         const Grid g = grid();
         const int dx = event->pos().x() - m_dragPos.x();
+        if (m_touchSequence) verticalGesture(1.0, m_dragPos.y(), event->pos().y());
         if (g.w > 0 && dx != 0) {
+            if (m_touchSequence) m_touchHorizontalMoved = true;
             const double dt = -double(dx) * m_span / g.w; // window shift, s
             m_center += dt;
             clampView();
@@ -1698,7 +1925,7 @@ void WaveView::mouseReleaseEvent(QMouseEvent *event)
         setCursor(Qt::CrossCursor);
         // Flush any un-emitted remainder so the device lands where the
         // mouse did.
-        if (m_have) {
+        if (m_have && (!m_touchSequence || m_touchHorizontalMoved)) {
             if (m_frame.running) {
                 emitShift(true);
             } else if (!m_frame.running && !m_deep) {

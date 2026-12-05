@@ -348,6 +348,27 @@ QWidget *ControlDock::buildCard(int c)
     vd->addWidget(up);
     v->addLayout(vd);
 
+    k.optimize = new QPushButton(tr("Optimize"), card);
+    k.optimize->setObjectName(QStringLiteral("voltageOptimize%1").arg(ch));
+    k.optimize->setFocusPolicy(Qt::NoFocus);
+    chTip(c, k.optimize, tr("Fit %1 hardware V/div and offset to the visible voltage area. "
+                           "The new range applies to future acquisitions; existing clipped samples cannot be recovered."));
+    connect(k.optimize, &QPushButton::clicked, this, [this, ch] { emit optimizeRequested(ch); });
+    k.resetZoom = new QPushButton(tr("1:1"), card);
+    k.resetZoom->setObjectName(QStringLiteral("voltageResetZoom%1").arg(ch));
+    k.resetZoom->setFocusPolicy(Qt::NoFocus);
+    chTip(c, k.resetZoom, tr("Reset %1 display zoom and pan to its hardware voltage range"));
+    connect(k.resetZoom, &QPushButton::clicked, this, [this, ch] { emit resetZoomRequested(ch); });
+    auto *optimizeRow = new QHBoxLayout;
+    optimizeRow->addWidget(k.optimize, 1);
+    optimizeRow->addWidget(k.resetZoom);
+    v->addLayout(optimizeRow);
+    k.displayScale = new QLabel(card);
+    k.displayScale->setObjectName(QStringLiteral("voltageDisplayScale%1").arg(ch));
+    k.displayScale->setWordWrap(true);
+    k.displayScale->hide();
+    v->addWidget(k.displayScale);
+
     // Position in divisions: arrows, value, zero.
     auto *pr = new QHBoxLayout;
     pr->setSpacing(5);
@@ -683,7 +704,8 @@ void ControlDock::setOnline(bool online)
 {
     m_online = online;
     for (QPushButton *b : findChildren<QPushButton *>()) {
-        if (b != m_toggleBtn && b != m_curTime && b != m_curLevel && b != m_curCh)
+        if (b != m_toggleBtn && b != m_curTime && b != m_curLevel && b != m_curCh
+            && b != m_card[0].resetZoom && b != m_card[1].resetZoom)
             b->setEnabled(online);
     }
     for (QComboBox *b : findChildren<QComboBox *>())
@@ -692,10 +714,31 @@ void ControlDock::setOnline(bool online)
         m_hold.stop();
         m_havePending = false;
         m_state = DeviceState{};
-        for (int c = 0; c < 2; ++c)
-            refresh(c);
     }
+    for (int c = 0; c < 2; ++c)
+        refresh(c);
     refreshTrig();
+}
+
+void ControlDock::setVoltageView(int ch, double displayVdiv, double zoom)
+{
+    if (ch < 1 || ch > 2)
+        return;
+    auto *label = m_card[ch - 1].displayScale;
+    const bool zoomed = std::isfinite(displayVdiv) && displayVdiv > 0.0 && std::isfinite(zoom)
+        && zoom > 0.0 && std::abs(zoom - 1.0) > 1e-6;
+    label->setVisible(zoomed);
+    if (zoomed)
+        label->setText(tr("Display %1/div (%2x)").arg(fmt::volts(displayVdiv)).arg(zoom, 0, 'g', 3));
+}
+
+void ControlDock::setOptimizePending(int ch, bool pending)
+{
+    if (ch < 1 || ch > 2)
+        return;
+    m_card[ch - 1].optimizePending = pending;
+    m_card[ch - 1].optimize->setText(pending ? tr("Applying...") : tr("Optimize"));
+    refresh(ch - 1);
 }
 
 void ControlDock::setState(const DeviceState &s)
@@ -728,6 +771,9 @@ void ControlDock::applyState(const DeviceState &s)
 void ControlDock::refresh(int c)
 {
     const ChannelState &cs = m_state.ch[c];
+    const int optimizeNeeds = (1 << DeviceState::Disp) | (1 << DeviceState::Scal) | (1 << DeviceState::Prob);
+    m_card[c].optimize->setEnabled(m_online && !m_card[c].optimizePending && (cs.known & optimizeNeeds) == optimizeNeeds
+                                  && cs.disp && cs.scal > 0.0 && cs.prob > 0.0);
     Card &k = m_card[c];
     const QString dash = QStringLiteral("--");
     k.on->setChecked(cs.disp);

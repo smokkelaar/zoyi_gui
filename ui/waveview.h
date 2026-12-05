@@ -85,6 +85,12 @@ public:
     // (V/div, offset V, screen divs = (v + offs) / vdiv), so the strip
     // draws each trace where the plot does. False when the plot has none.
     bool channelMap(int c, double &vdiv, double &offs) const;
+    // Display-only voltage view. Channels are physical, zero-based. These
+    // bounds include local touch zoom/pan and do not imply extra ADC detail.
+    bool displayedVoltageBounds(int channel, double &minimum, double &maximum) const;
+    double verticalZoom(int channel) const;
+    bool hasVerticalView(int channel = -1) const;
+    void resetVerticalView(int channel = -1);
     QSize minimumSizeHint() const override { return QSize(280, 180); }
     // Cursors: mode bit 1 = A/B time cursors, bit 2 = A/B level cursors
     // on channel ch (0/1). Dragged on the plot. cursorsChanged reports
@@ -107,6 +113,7 @@ signals:
     void triggerLevelRequested(double volts);           // T tag drag: TRIG:EDGE:LEV
     void renderStats(double fps, qreal lastPaintMs, qreal lastDrawMs); // 2 s, debug
     void renderSincChanged(bool on);      // Sinc vs Line: the pump aligns on that curve
+    void verticalViewChanged();          // local voltage mapping changed
 
 protected:
     bool event(QEvent *event) override;
@@ -136,6 +143,24 @@ private:
     // tag drag previews its offset locally until the meter confirms.
     double chanVdiv(int c) const;
     double chanOffs(int c) const;
+    double deviceVdiv(int c) const;
+    double deviceOffs(int c) const;
+    void verticalGesture(double scale, double previousY, double currentY);
+    void horizontalPinch(double scale, double centerX);
+    void beginTouchPair(const QPointF &a, const QPointF &b);
+    void updateTouchPair(const QPointF &a, const QPointF &b);
+    void finishTouch();
+    double m_verticalZoom[2] = {1.0, 1.0};
+    double m_verticalShift[2] = {0.0, 0.0}; // displayed grid divisions
+    bool m_touchSequence = false;
+    bool m_touchSingle = false;
+    bool m_touchPair = false;
+    bool m_touchHorizontalMoved = false;
+    int m_touchAxes = 0; // 1 horizontal, 2 vertical; fixed for one pinch
+    int m_touchIds[2] = {-1, -1};
+    QPointF m_touchCenter;
+    double m_touchDistance = 0.0;
+    double m_gestureTotalScale = 1.0;
     double tagY(int c, const Grid &g) const; // ground tag y, clamped to the grid
     int tagAt(const QPoint &pos) const;      // channel 0/1 under pos, -1 none
     // Trigger level: y of the level on the source channel's scale,

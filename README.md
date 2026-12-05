@@ -68,8 +68,19 @@ round trips per frame.
 Keyboard: Space starts or stops, A arms a single capture, C centres the
 trigger point.
 
-On a touchscreen, pinch in or out on the live waveform to change the
-horizontal timebase, anchored around the midpoint between your fingers.
+On a touchscreen, spread your fingers to zoom in and bring them together to
+zoom out. Start with the fingers above/below each other for voltage zoom,
+side by side for time zoom, or diagonally for both. Drag to move the viewed
+area. Voltage zoom is local to the display and stays in place as new frames
+arrive; it does not add ADC resolution or change the scope's V/div.
+
+Each channel's V/div card has **Optimize** and **1:1**. Optimize chooses the
+smallest supported hardware range and offset that fit that channel's visible
+voltage area. It respects probe attenuation and offset limits, confirms the
+settings, then waits for a new acquisition before removing local zoom. When
+stopped, it arms one single capture; a trigger must arrive. **1:1** resets only
+that channel's display zoom without changing hardware. The large V/div value
+is the hardware setting; a separate label shows any display magnification.
 
 ## Requirements
 

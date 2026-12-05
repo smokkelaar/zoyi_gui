@@ -105,6 +105,10 @@ signals:
     void reply(int tag, const QString &text, const QByteArray &raw);
     void capsKnown(const DeviceCaps &caps);  // Capability probe done
     void measReady(int ch, const meas::Result &res); // WAV:MEAS? firmware readouts
+    // Read-back confirmation only: the UI must wait for a fresh matching frame
+    // before replacing a digital view of an older acquisition.
+    void voltageOptimized(int ch, bool success, double scale, double offset, const QString &message,
+                          int baselineSequence = -1);
 
 public slots:
     void start();
@@ -132,6 +136,7 @@ public slots:
     // read-back of the same setting: it confirms the model and is the
     // barrier that restarts the cycle (a set releases the frame lease).
     void setChannelValue(int ch, int field, double value);
+    void optimizeChannelVoltage(int ch, double minimumV, double maximumV);
     void setTimeOffset(double s); // absolute TIM:OFFS (Position box, zero)
 
     // Trigger controls. field = DeviceState::TrigField. TSour: 1/2,
@@ -172,7 +177,8 @@ private:
         SCap,               // capability probe answer (ch = probe index)
         SRollN,             // Record count (POIN 0 PRE?) of a roll cycle
         SRollScal,          // TIM:SCAL? barrier after a timebase step while rolling
-        SUser               // Request() answer (ch = tag), any gen
+        SUser,              // Request() answer (ch = tag), any gen
+        SOptimizeScale, SOptimizeOffset, SOptimizeDone, SOptimizeBaseline
     };
     // The meter rolls when ACQ:ROLL is on, TIM:SCAL >= 200 ms/div and
     // the sweep is AUTO (firmware request.hpp rolling()).
@@ -181,6 +187,7 @@ private:
     void submitPoll(int idx, Step step, bool ahead, const QString &key = QString());
     bool applyPoll(int idx, const QString &answer); // true: the model changed
     bool applyTrigPoll(int idx, const QString &answer); // indices 10-15
+    void finishVoltageOptimize(int ch, bool success, const QString &message);
     bool pollServed(int idx) const; // false: the firmware lacks that query
     void pollTick(); // one round-robin query, rate-limited (frame gaps / idle)
     qint64 cookie(Step s, int ch) const { return (qint64(m_gen) << 16) | (s << 8) | ch; }
@@ -216,6 +223,15 @@ private:
     static double ladderStep(double cur, int dir); // 1-2-5, 10 ns .. 20 s
 
     ScpiClient *m_client = nullptr;
+    struct VoltageOptimize {
+        bool pending = false;
+        unsigned token = 0;
+        int readMask = 0;
+        double scale = 0.0, offset = 0.0;
+        int baselineSequence = -1;
+    };
+    VoltageOptimize m_voltageOptimize[2];
+    unsigned m_voltageToken = 0;
     QTimer m_retry;     // 30 ms after a skipped frame
     QTimer m_setupRetry; // 2 s: re-read CHAN DISP? and redo the setup (no channel / bad base PRE)
     QTimer m_watchdog;  // 4 s without a response -> resync

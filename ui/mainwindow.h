@@ -48,6 +48,7 @@ signals:
     void wantSet(const QString &cmd);                       // FramePump::sendCommand
     void wantPumpStart(); // 5: the scope pump runs only in SCOP mode
     void wantPumpStop();  // the meter left SCOP mode on the same link
+    void wantVoltageOptimization(int channel, double minimumV, double maximumV);
 
 protected:
     void closeEvent(QCloseEvent *event) override; // QSettings
@@ -77,6 +78,17 @@ private:
     void setMcp(bool on, quint16 port);
     void setChipState(const QString &cls, const QString &text);
     void setLinkChip(const QString &ledColor, const QString &text);
+    void requestVoltageOptimization(int channel);
+    void checkVoltageOptimizationFrame(const WaveFrame &frame);
+    void updateVoltageView();
+    void cancelVoltageOptimizations();
+    struct VoltageOptimization {
+        bool pending = false, confirmed = false, single = false;
+        int previousSequence = -1;
+        double scale = 0.0, offset = 0.0;
+        QTimer *deadline = nullptr;
+    };
+    VoltageOptimization m_voltageOptimization[2];
 
     QComboBox *m_ports = nullptr;
     QPushButton *m_connect = nullptr;

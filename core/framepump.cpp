@@ -2,6 +2,7 @@
 
 #include "lanczos.h"
 #include "scpiclient.h"
+#include "voltageoptimize.h"
 
 #include <QDateTime>
 #include <QSettings>
@@ -174,6 +175,8 @@ void FramePump::stop()
     if (!m_active)
         return;
     m_active = false;
+    for (int ch = 1; ch <= 2; ++ch)
+        finishVoltageOptimize(ch, false, QStringLiteral("Disconnected before voltage settings were confirmed"));
     if (m_client) // the link may stay up (DMM/GEN): no queued scope traffic after this
         m_client->dropPumpWork();
     m_retry.stop();
@@ -424,6 +427,57 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
     }
     if (!m_active)
         return;
+    if (step == SOptimizeScale || step == SOptimizeOffset || step == SOptimizeDone || step == SOptimizeBaseline) {
+        if (ch < 1 || ch > 2)
+            return;
+        auto &pending = m_voltageOptimize[ch - 1];
+        if (!pending.pending || unsigned(cookieV >> 16) != pending.token)
+            return;
+        if (step == SOptimizeBaseline) {
+            bool sequenceOk = false;
+            const int sequence = answer.trimmed().toInt(&sequenceOk);
+            if (!sequenceOk || sequence < 0) {
+                finishVoltageOptimize(ch, false, QStringLiteral("Cannot identify the current capture; voltage settings were not changed"));
+                ++m_gen;
+                restartAfterBarrier();
+            } else {
+                pending.baselineSequence = sequence;
+            }
+            return;
+        }
+        bool ok = false;
+        const double value = answer.trimmed().toDouble(&ok);
+        if (step != SOptimizeDone) {
+            const int field = step == SOptimizeScale ? DeviceState::Scal : DeviceState::Offs;
+            if (ok && std::isfinite(value) && (field != DeviceState::Scal || value > 0.0)) {
+                applyPoll((ch - 1) * DeviceState::FieldCount + field, answer.trimmed());
+                pending.readMask |= step == SOptimizeScale ? 1 : 2;
+            }
+            return;
+        }
+        if (ok && std::isfinite(value))
+            applyPoll(DeviceState::kTrigBase + DeviceState::TLev, answer.trimmed());
+        const auto &state = m_state.ch[ch - 1];
+        const bool matched = pending.baselineSequence >= 0 && pending.readMask == 3
+            && std::abs(state.scal - pending.scale) <= pending.scale * 1e-6
+            && std::abs(state.offs - pending.offset) <= pending.scale / 40.0 + 1e-9;
+        m_preCache[0].clear();
+        m_preCache[1].clear();
+        emit stateChanged(m_state);
+        finishVoltageOptimize(ch, matched, matched
+            ? QStringLiteral("Hardware voltage range confirmed; waiting for a new acquisition")
+            : QStringLiteral("The scope did not confirm the requested voltage range; display zoom was retained"));
+        if (m_idle) {
+            m_idle = false;
+            m_deepDue = true;
+            m_idlePoll.stop();
+            startRecordFetch(true);
+        } else {
+            ++m_gen;
+            restartAfterBarrier();
+        }
+        return;
+    }
     // State answers are plain reads, valid whatever the gen: a window
     // barrier bumps gen while the connect-time reads are still queued.
     if (step == SPoll || step == SSet) {
@@ -2170,6 +2224,7 @@ void FramePump::setChannelValue(int ch, int field, double value)
     if (!m_active || !m_client || ch < 1 || ch > 2 || field < 0
         || field >= DeviceState::FieldCount)
         return;
+    finishVoltageOptimize(ch, false, QStringLiteral("Voltage optimization superseded by another channel control"));
     QString arg;
     switch (field) {
     case DeviceState::Disp:
@@ -2225,6 +2280,76 @@ void FramePump::setChannelValue(int ch, int field, double value)
         m_ovPos.start();
 }
 
+void FramePump::finishVoltageOptimize(int ch, bool success, const QString &message)
+{
+    if (ch < 1 || ch > 2 || !m_voltageOptimize[ch - 1].pending)
+        return;
+    auto &pending = m_voltageOptimize[ch - 1];
+    pending.pending = false;
+    if (m_client)
+        m_client->dropQueued(QStringLiteral("VOPT:%1").arg(ch));
+    const auto &state = m_state.ch[ch - 1];
+    emit voltageOptimized(ch, success, state.scal, state.offs, message, pending.baselineSequence);
+    emit info((success ? QStringLiteral(". ") : QStringLiteral("! ")) + message);
+}
+
+void FramePump::optimizeChannelVoltage(int ch, double minimumV, double maximumV)
+{
+    auto reject = [&](const QString &message) {
+        emit voltageOptimized(ch, false, 0.0, 0.0, message);
+        emit info(QStringLiteral("! ") + message);
+    };
+    if (!m_active || !m_client || ch < 1 || ch > 2) {
+        reject(QStringLiteral("Connect the scope before optimizing its voltage range"));
+        return;
+    }
+    const auto &state = m_state.ch[ch - 1];
+    const int need = (1 << DeviceState::Disp) | (1 << DeviceState::Scal) | (1 << DeviceState::Prob);
+    if ((state.known & need) != need || !state.disp) {
+        reject(QStringLiteral("Wait for the enabled channel's voltage and probe settings"));
+        return;
+    }
+    const auto selected = voltage::fit(minimumV, maximumV, state.prob);
+    if (!selected.valid) {
+        reject(QStringLiteral("The visible voltage area exceeds the scope's range or offset limits"));
+        return;
+    }
+    finishVoltageOptimize(ch, false, QStringLiteral("Voltage optimization replaced by a newer request"));
+    auto &pending = m_voltageOptimize[ch - 1];
+    pending = {true, ++m_voltageToken, 0, selected.scale, selected.offset};
+    const unsigned token = pending.token;
+    const QString key = QStringLiteral("VOPT:%1").arg(ch);
+    for (int field : {DeviceState::Scal, DeviceState::Offs})
+        m_client->dropQueued(QStringLiteral("CH%1:%2").arg(ch).arg(field));
+    auto set = [&](const QString &command) { m_client->submit(command, 0, false, false, false, key, true); };
+    auto query = [&](const QString &command, Step step) {
+        m_client->submit(command, (qint64(token) << 16) | (step << 8) | ch, true, false, true, key, true);
+    };
+    // SEQ names a leased record. Release an older lease before asking for the
+    // latest pre-change sequence, so a delayed held record cannot look fresh.
+    set(QStringLiteral("WAV:SNAP"));
+    query(QStringLiteral("WAV:SEQ?"), SOptimizeBaseline);
+    set(QStringLiteral("CHAN%1:SCAL %2").arg(ch).arg(selected.scale, 0, 'g', 12));
+    set(QStringLiteral("CHAN%1:OFFS %2").arg(ch).arg(selected.offset, 0, 'g', 12));
+    const auto &trigger = m_state.trig;
+    const int triggerNeed = (1 << DeviceState::TSour) | (1 << DeviceState::TLev);
+    if ((trigger.known & triggerNeed) == triggerNeed && trigger.source == ch
+        && std::isfinite(trigger.level)) {
+        if (trigger.level >= -4.0 * selected.scale - selected.offset
+            && trigger.level <= 4.0 * selected.scale - selected.offset)
+            set(QStringLiteral("TRIG:EDGE:LEV %1").arg(trigger.level, 0, 'g', 12));
+        else
+            emit info(QStringLiteral(". Existing trigger voltage lies outside the optimized visible area; scope trigger read-back will show its reachable level"));
+    }
+    query(QStringLiteral("CHAN%1:SCAL?").arg(ch), SOptimizeScale);
+    query(QStringLiteral("CHAN%1:OFFS?").arg(ch), SOptimizeOffset);
+    query(QStringLiteral("TRIG:EDGE:LEV?"), SOptimizeDone);
+    QTimer::singleShot(8000, this, [this, ch, token] {
+        if (m_voltageOptimize[ch - 1].pending && m_voltageOptimize[ch - 1].token == token)
+            finishVoltageOptimize(ch, false, QStringLiteral("Voltage setting confirmation timed out; display zoom was retained"));
+    });
+}
+
 void FramePump::setTimeOffset(double s)
 {
     if (!m_active || !m_client || !m_running || m_idle)
@@ -2238,6 +2363,8 @@ void FramePump::setTimeOffset(double s)
 
 void FramePump::onResynced()
 {
+    for (int ch = 1; ch <= 2; ++ch)
+        finishVoltageOptimize(ch, false, QStringLiteral("Connection resynchronized before voltage settings were confirmed"));
     // The 1.5 s horizontal refresh keeps feeding the watchdog, so it would never see this.
     if (!m_active || m_idle)
         return;

@@ -32,9 +32,13 @@ public slots:
     void setCollapsed(bool collapsed);
     void setCursorReadout(int mode, double tA, double tB, double vA, double vB, int ch);
     void relabelChannels(); // theme::setChannelsSwapped: names, colors and card order
+    void setVoltageView(int ch, double displayVdiv, double zoom);
+    void setOptimizePending(int ch, bool pending);
 
 signals:
     void channelValue(int ch, int field, double value); // DeviceState::Field
+    void optimizeRequested(int physicalChannel); // 1/2; fit the visible voltage area in hardware
+    void resetZoomRequested(int physicalChannel); // Local display only
     void triggerValue(int field, double value);         // DeviceState::TrigField
     void trigAlignChanged(bool on);                     // PC sub-sample alignment
     void triggerMidpoint(int source);                   // 50%: level to the signal's midpoint
@@ -75,6 +79,10 @@ private:
         QPushButton *on = nullptr;
         QLabel *probeLbl = nullptr;
         QLabel *scale = nullptr;
+        QPushButton *optimize = nullptr;
+        QPushButton *resetZoom = nullptr;
+        QLabel *displayScale = nullptr;
+        bool optimizePending = false;
         QLabel *pos = nullptr;
         QPushButton *ac = nullptr, *dc = nullptr;
         QComboBox *prob = nullptr; // presets, plus the meter's ratio when it is none
