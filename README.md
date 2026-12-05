@@ -52,6 +52,12 @@ round trips per frame.
   clipboard.
 - CSV export of the frame on screen (Ctrl+S) or of the whole record.
 - A "clean view" (F11) that shows just the plot, handy for screen recording.
+- A passive PLC / HLC monitor with separate RF/Beacon and SLAC / ISO 15118
+  tables. Raw scope recordings feed a checksum-gated HomePlug receiver, MAC
+  reassembly, SLAC/SDP/TCP/V2GTP parsing and an offline EXI codec. Includes a
+  clearly labelled synthetic demo and PCAP/PCAPNG replay without a connected
+  vehicle. TLS-encrypted content remains encrypted. See
+  [HLC operation and limitations](plc_poc/HLC-README.txt).
 - An FFT and Bode panel (**... → FFT and Bode**) on firmware that lists `SPEC` or `BODE` in
   `SYST:CAP?` (the fletto2 test builds; not in upstream OpenOSC yet). The FFT tab shows the
   meter's own spectrum while the meter shows its FFT view (Analyze → Display → FFT), in dBV

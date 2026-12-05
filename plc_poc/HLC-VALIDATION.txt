@@ -1,0 +1,47 @@
+SLAC / ISO 15118 validation - 5 December 2026
+
+Final delivered Python backend: 71 tests passed.
+Command from plc_poc:
+  python -m unittest test_hlc_protocols test_hlc_pipeline test_pcap_reader test_live_session test_capture_session
+Coverage: SLAC field offsets and unsupported variants, actual binary EXI,
+TCP segmentation/reordering/retransmission/sequence wrap, gap handling,
+checksums, encrypted TLS labels, bounded capture readers and worker queues.
+The protocol suite includes an independent upstream DIN EXI test vector.
+
+HomePlug PHY/link: 14 tests passed (test_decode_link.py).
+Public upstream IQ reference recordings were also passed through the actual
+live_session.py --decoder-worker process with the 1.8 MHz CP high-pass filter.
+One recording produced a verified SOF and CM_SLAC_MATCH.CNF; another produced
+a verified Beacon. Header CRC24, PHY CRC32 and MAC ICV are checked before
+forwarding a complete Ethernet frame. These are public reference recordings,
+not captures from the user's charger.
+
+Qt integration suite passed:
+  make -f tests/gui_capture_test.mk BUILD=build/hlc-gui-test gui-capture-test -j3
+Coverage includes prior raw capture/Beacon behavior, bounded protocol rows,
+stable selection, honest quality labels, actual offline replay, malformed
+messages, graceful STOP, reconnect and close. The final Windows executable
+was built with MSYS2 UCRT64 and static Qt.
+
+Native Windows smoke test on the packaged executable:
+- Opened More > PLC / SLAC / ISO 15118 > Demo session.
+- Replay completed with 29 protocol events from 34 synthetic Ethernet frames.
+- SYNTHETIC DEMO remains visible after completion.
+- Selected CurrentDemandRes: 31.8 A and 399.5 V shown in the summary, with
+  the original schema values/multipliers/units present in the details.
+- SLAC, SDP, SAP and ISO 15118-2 rows are visible; TLS is marked Encrypted.
+- This read-only replay did not use the scope capture worker.
+
+Limits of this evidence:
+- No real vehicle SLAC/ISO 15118 charging session has been tested here.
+- Real RF reference validation covers a single PHY block. Multiple PHY block
+  reception is implemented but lacks a real multi-block RF reference test.
+- The demo intentionally mixes AC/DC examples to exercise the viewer; it is
+  not a complete compliant charging session or evidence of live reception.
+- Scope captures have USB transfer gaps; one detected burst is processed per
+  recording. Complete reception of all charging messages is not guaranteed.
+- TLS application payloads are not decrypted. ISO 15118-20, fragmented
+  HomePlug management messages and IPv6 fragment reassembly are unsupported.
+
+For setup and use, see HLC-README.txt. No additional scope firmware is needed
+above the existing OpenOSC CP-PWM2 build with raw CAPTURE support.

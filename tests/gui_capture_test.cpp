@@ -12,6 +12,8 @@
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QTableWidget>
+#include <QPlainTextEdit>
+#include <QTabWidget>
 #include <QPushButton>
 #include <QLabel>
 #include <QThread>
@@ -184,6 +186,69 @@ int main(int argc, char **argv) {
     check(window.m_plcLiveTable->item(0, 1)->text() == "5", "oldest capture evicted first");
     check(window.m_plcLiveTable->item(99, 0)->data(Qt::UserRole).toString().contains("capture-104.f32"), "raw capture path available in details");
 
+    QJsonObject protocolMessage{{"protocol", "SLAC"}, {"name", "CM_SLAC_PARM.REQ"}, {"status", "decoded"},
+        {"source", "02:00:00:00:00:01"}, {"destination", "ff:ff:ff:ff:ff:ff"},
+        {"summary", "EV requests SLAC parameters"}, {"details", QJsonObject{{"run_id", "0011223344556677"}}}};
+    QJsonObject protocolEvent{{"type", "protocol"}, {"event_id", "packet-1-message-1"},
+        {"received_utc", "2026-12-05T12:34:56.789Z"}, {"message", protocolMessage}, {"source_file", "session.pcap"}};
+    window.readPlcLive(QJsonDocument(protocolEvent).toJson(QJsonDocument::Compact) + '\n');
+    check(window.m_plcProtocolTable->rowCount() == 1 && window.m_plcProtocolMessages == 1, "SLAC event creates protocol row separately from capture rows");
+    check(window.m_plcLiveTable->rowCount() == 100, "protocol events preserve Beacon capture history");
+    check(window.m_plcProtocolTable->item(0, 0)->text().endsWith(":56.789"), "protocol timestamp uses original capture milliseconds");
+    check(window.m_plcProtocolTable->item(0, 2)->text() == "CM_SLAC_PARM.REQ", "SLAC message name displayed");
+    check(window.m_plcProtocolTable->item(0, 3)->text().contains("02:00:00:00:00:01"), "SLAC endpoint direction displayed");
+    check(window.m_plcProtocolTable->item(0, 4)->text() == "Decoded", "parsed protocol message not labelled CRC-verified Beacon");
+    window.handlePlcLiveEvent(protocolEvent);
+    check(window.m_plcProtocolMessages == 1, "duplicate message event ID updates instead of inflating count");
+    window.m_plcProtocolTable->selectRow(0);
+    check(window.m_plcProtocolDetails->toPlainText().contains("0011223344556677") &&
+          window.m_plcProtocolDetails->toPlainText().contains("session.pcap"), "selected message includes decoded fields and source evidence");
+    const QString selectedDetails = window.m_plcProtocolDetails->toPlainText();
+    protocolMessage["protocol"] = "ISO15118-2"; protocolMessage["name"] = "SessionSetupReq";
+    protocolMessage["direction"] = "EV → EVSE"; protocolMessage["summary"] = "Session setup, EVCCID=020000000001";
+    protocolEvent["event_id"] = "packet-2-message-1"; protocolEvent["message"] = protocolMessage;
+    window.handlePlcLiveEvent(protocolEvent);
+    check(window.m_plcProtocolTable->item(1, 2)->text() == "SessionSetupReq", "ISO 15118 application message displayed");
+    check(window.m_plcProtocolTable->currentRow() == 0 && window.m_plcProtocolDetails->toPlainText() == selectedDetails,
+          "new protocol messages do not move selection or replace selected details");
+    for (const QString &quality : {QStringLiteral("encrypted"), QStringLiteral("partial"), QStringLiteral("unsupported"), QStringLiteral("invalid"), QStringLiteral("verified")}) {
+        protocolMessage["status"] = quality; protocolMessage["protocol"] = "TLS";
+        protocolMessage["name"] = "ApplicationData"; protocolEvent["message"] = protocolMessage;
+        protocolEvent["event_id"] = quality; window.handlePlcLiveEvent(protocolEvent);
+    }
+    check(window.m_plcProtocolTable->item(2, 4)->text() == "Encrypted", "encrypted TLS is not claimed to be decoded");
+    check(window.m_plcProtocolTable->item(3, 4)->text() == "Incomplete", "partial TCP/message is explicit");
+    check(window.m_plcProtocolTable->item(4, 4)->text() == "Unsupported", "unsupported schemas are explicit");
+    check(window.m_plcProtocolTable->item(5, 4)->text() == "Invalid", "invalid content is explicit");
+    check(window.m_plcProtocolTable->item(6, 4)->text() == "Unconfirmed", "unknown quality cannot create false verified status");
+    window.handlePlcLiveEvent(QJsonObject{{"type", "protocol"}, {"message", "not an object"}});
+    window.handlePlcLiveEvent(QJsonObject{{"type", "protocol"}, {"message", QJsonObject{{"protocol", "SLAC"}}}});
+    check(window.m_plcProtocolTable->rowCount() == 7, "malformed or nameless protocol events ignored");
+    protocolMessage["raw_payload_hex"] = QString(200000, 'a'); protocolEvent["event_id"] = "large";
+    protocolEvent["message"] = protocolMessage; window.handlePlcLiveEvent(protocolEvent);
+    check(window.m_plcProtocolTable->item(7, 0)->data(Qt::UserRole).toString().size() < 132000,
+          "large protocol details bounded while original saved log remains authoritative");
+    protocolMessage.remove("raw_payload_hex"); protocolEvent["message"] = protocolMessage;
+    for (int i = 0; i < 105; ++i) {
+        protocolEvent["event_id"] = QString("bounded-%1").arg(i); window.handlePlcLiveEvent(protocolEvent);
+    }
+    check(window.m_plcProtocolTable->rowCount() == 100, "protocol table keeps latest 100 messages");
+    check(window.m_plcProtocolTable->item(0, 0)->data(Qt::UserRole + 1).toString() == "bounded-5", "oldest protocol messages evicted first");
+    check(window.m_plcProtocolTable->currentRow() == -1, "evicted selected message does not silently select a different message");
+    protocolEvent["demo"] = true; protocolEvent["event_id"] = "demo-marker"; window.handlePlcLiveEvent(protocolEvent);
+    check(window.m_plcProtocolCount->text().startsWith("SYNTHETIC DEMO"), "synthetic examples remain visibly labelled after messages arrive");
+    protocolMessage["timestamp"] = 9e18; protocolMessage["status"] = "header_only";
+    protocolEvent["message"] = protocolMessage; protocolEvent["event_id"] = "invalid-timestamp";
+    protocolEvent.remove("received_utc"); protocolEvent["timestamp"] = "2026-12-05T12:34:56.789Z";
+    window.handlePlcLiveEvent(protocolEvent);
+    check(window.m_plcProtocolTable->item(99, 0)->text() == "Time unavailable", "invalid original packet time never becomes current replay time");
+    check(window.m_plcProtocolTable->item(99, 4)->text() == "Header only", "a validated PHY header is distinct from a decoded application message");
+    window.handlePlcLiveEvent(QJsonObject{{"type", "worker_diagnostic"}, {"message", "missing EXI helper test diagnostic"}});
+    check(window.m_plcLog->toPlainText().contains("missing EXI helper test diagnostic"), "worker dependency errors remain visible in GUI log");
+    const auto replayArgs = window.plcReplayArguments("test-app", "capture file.pcapng", "test-output");
+    check(replayArgs.value(replayArgs.indexOf("--input") + 1) == "capture file.pcapng" && !replayArgs.contains("--port"),
+          "capture replay passes an exact file path without any serial port");
+
     // Disconnect all serial commands from the real worker. The fake process has
     // no serial code: this test must never open the attached meter.
     QObject::disconnect(&window, nullptr, window.m_client, nullptr);
@@ -192,6 +257,45 @@ int main(int argc, char **argv) {
     QObject::connect(&window, &MainWindow::wantOpen, &window, [&](const QString &port) { ++opens; openedPort = port; });
     QObject::connect(&window, &MainWindow::wantClose, &window, [&] { ++closes; });
     QObject::connect(&window, &MainWindow::wantPumpStop, &window, [&] { ++pumpStops; });
+    const QString fakeReplayPath = settings.filePath("fake_replay.py");
+    QFile fakeReplay(fakeReplayPath); check(fakeReplay.open(QIODevice::WriteOnly), "create fake packet replay");
+    fakeReplay.write(R"PY(import json,sys
+print(json.dumps({'type':'protocol','event_id':'replay-1','replay':True,'received_utc':'2026-12-05T12:34:56.789Z','message':{'protocol':'SLAC','name':'CM_SLAC_MATCH.CNF','status':'decoded','summary':'SLAC matching confirmed'}}),flush=True)
+assert sys.stdin.readline().strip()=='STOP'
+print(json.dumps({'type':'stopped','replay':True,'restored':False,'failed':False}),flush=True)
+)PY");
+    fakeReplay.close();
+    window.m_online = true;
+    window.beginPlcReplay("python", {"-u", fakeReplayPath});
+    check(until([&] { return window.m_plcProtocolMessages == 1; }), "offline reader delivers protocol events");
+    check(window.m_online && !window.m_plcLiveActive && window.m_plcReplayActive && opens == 0 && closes == 0 && pumpStops == 0,
+          "offline replay never borrows or changes scope connection");
+    check(!window.m_plcLiveStart->isEnabled() && window.m_connect->isEnabled(), "replay blocks a competing live reader while scope controls remain available");
+    window.beginPlcLive("python", {}, "COM_TEST");
+    check(!window.m_plcLiveActive && closes == 0, "live backend cannot start during packet replay");
+    window.stopPlcReplay();
+    check(until([&] { return !window.m_plcReplayActive; }), "offline reader accepts graceful STOP");
+    check(window.m_online && opens == 0 && closes == 0 && pumpStops == 0, "replay stop does not reconnect or stop the scope");
+    check(window.m_plcLiveStatus->text().contains("stopped") && !window.m_plcLiveStatus->text().contains("restoration"),
+          "restored=false in file replay is not a hardware restoration failure");
+    const QString realReplayPath = settings.filePath("saved_protocol.jsonl");
+    QFile realReplay(realReplayPath); check(realReplay.open(QIODevice::WriteOnly), "create saved event replay");
+    const QJsonObject savedProtocol{{"type", "protocol"}, {"received_utc", "2026-12-05T12:34:56.789Z"},
+        {"message", QJsonObject{{"protocol", "ISO15118-2"}, {"name", "SessionStopReq"}, {"status", "decoded"},
+         {"summary", "ChargingSession=Terminate"}, {"details", QJsonObject{{"ChargingSession", "Terminate"}}}}}};
+    realReplay.write(QJsonDocument(savedProtocol).toJson(QJsonDocument::Compact) + '\n'); realReplay.close();
+    auto realReplayArgs = window.plcReplayArguments(QDir::currentPath(), realReplayPath, settings.filePath("replayed_events"));
+    realReplayArgs << "--demo";
+    window.beginPlcReplay("python", realReplayArgs);
+    check(until([&] { return !window.m_plcReplayActive; }), "actual JSONL replay backend finishes without scope hardware");
+    check(window.m_plcProtocolMessages == 1 && window.m_plcProtocolTable->item(0, 2)->text() == "SessionStopReq",
+          "real saved-event parser and subprocess framing reach the GUI");
+    check(window.m_plcLiveStatus->text().contains("finished") && window.m_plcProtocolCount->text().startsWith("SYNTHETIC DEMO"),
+          "natural replay completion keeps explicit demo provenance");
+    check(window.m_online && opens == 0 && closes == 0, "real replay leaves normal USB connection alone");
+    window.beginPlcReplay(settings.filePath("missing-python.exe"), {});
+    check(until([&] { return !window.m_plcReplayActive; }), "missing replay backend recovers controls");
+    check(window.m_online && opens == 0 && closes == 0, "replay failure leaves connected scope untouched");
     const QString fakePath = settings.filePath("fake_backend.py");
     QFile fake(fakePath); check(fake.open(QIODevice::WriteOnly), "create fake backend");
     fake.write(R"PY(import json,sys,time
@@ -254,6 +358,6 @@ time.sleep(.15)
     window.m_userClose = true;
     const QFileInfoList files = QDir(window.plcCaptureDirectory()).entryInfoList({"*seq21474836*"}, QDir::Files);
     for (const QFileInfo &f : files) if (!previous.contains(f.fileName())) QFile::remove(f.absoluteFilePath());
-    std::puts("PASS: manual capture regression; live fragmented/oversized JSONL, CRC-gated fields, bounded history, fake subprocess STOP, exclusive serial handoff, safe reconnect, failed restoration, cancelled handoff, missing backend, graceful window close");
+    std::puts("PASS: raw capture and Beacon regressions; bounded SLAC/ISO15118/TLS messages, honest quality labels and stable selection; offline PCAP reader without USB ownership; graceful STOP, reconnect and close");
     return 0;
 }

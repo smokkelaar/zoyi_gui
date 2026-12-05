@@ -1,4 +1,4 @@
-"""Live OpenOSC Beacon monitor. JSONL stdout; send STOP on stdin to restore and exit.
+"""Live OpenOSC PLC / HLC monitor. JSONL stdout; send STOP on stdin to restore and exit.
 
 One serial owner, bounded asynchronous decoding, all captures retained on disk.
 """
@@ -12,6 +12,9 @@ import threading
 import time
 import serial
 from capture_session import Scope, SETTINGS, save_frame, write_json, restore_settings
+
+MAX_WORKER_LINE = 1024 * 1024
+WORKER_TYPES = {'worker_ready', 'decode_start', 'beacon', 'link', 'protocol', 'error', 'worker_diagnostic'}
 
 
 def emit(kind, **fields):
@@ -36,29 +39,42 @@ def publish_event(kind, log, **data):
 
 
 def decoder_worker(decoder_dir):
-    from decode_beacon import decode_beacon
+    from hlc_pipeline import HlcPipeline
+    pipeline = HlcPipeline(decoder_dir)
     print(json.dumps(dict(type='worker_ready')), flush=True)
+    last_job = None
     for line in sys.stdin:
         job = json.loads(line)
+        last_job = job
         print(json.dumps(dict(type='decode_start', path=job['path'], sequence=job['sequence'])), flush=True)
         try:
-            result = decode_beacon(job['path'], job['sample_rate_hz'], decoder_dir, highpass_hz=1_800_000)
+            result, messages = pipeline.process(job)
         except Exception as exc:
             result = dict(status='error', error=str(exc), header_crc_ok=False, payload_crc_ok=False, payload_decoded=False, beacon=None)
-        write_json(Path(job['path']).with_suffix('.beacon.json'), result)
-        print(json.dumps(dict(type='beacon', path=job['path'], sequence=job['sequence'],
+            messages = []
+        kind = 'beacon' if result.get('status') == 'valid_beacon' else 'link'
+        write_json(Path(job['path']).with_suffix('.beacon.json' if kind == 'beacon' else '.link.json'), result)
+        print(json.dumps(dict(type=kind, path=job['path'], sequence=job['sequence'],
                          received_utc=job['received_utc'], result=result), allow_nan=False), flush=True)
+        for message in messages:
+            print(json.dumps(dict(type='protocol', path=job['path'], sequence=job['sequence'],
+                received_utc=job['received_utc'], message=message), allow_nan=False), flush=True)
+    if last_job:
+        for message in pipeline.flush():
+            print(json.dumps(dict(type='protocol', path=last_job['path'], sequence=last_job['sequence'],
+                received_utc=last_job['received_utc'], message=message), allow_nan=False), flush=True)
 
 
 class DecoderQueue:
     def __init__(self, decoder_dir, event=emit):
         self.decoder_dir, self.event = str(decoder_dir), event
         self.active_at = None
-        self.pending = self.deferred = self.valid = self.headers = 0
+        self.pending = self.deferred = self.valid = self.headers = self.messages = 0
         self.start()
     def start(self):
         import subprocess
-        self.results = queue.Queue()
+        self.results = queue.Queue(maxsize=128)
+        self.worker_fault = threading.Event()
         self.start_at = time.monotonic()
         self.ready = False
         self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
@@ -67,11 +83,24 @@ class DecoderQueue:
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         # A restarted worker must not receive late output from the old reader.
         results = self.results
+        fault = self.worker_fault
         def read_output(stream, errors=False):
-            for line in stream:
-                try: value = json.loads(line) if not errors else dict(type='worker_diagnostic', message=line.strip())
-                except ValueError: value = dict(type='worker_diagnostic',message=line.strip())
-                results.put(value)
+            while True:
+                try:
+                    line = stream.readline(MAX_WORKER_LINE + 1)
+                    if not line: return
+                    if len(line) > MAX_WORKER_LINE: raise ValueError('Worker line exceeds limit')
+                    value = json.loads(line) if not errors else dict(type='worker_diagnostic', message=line.strip())
+                    if not isinstance(value, dict) or value.get('type') not in WORKER_TYPES:
+                        raise ValueError('Invalid decoder event')
+                    if value['type'] in ('beacon', 'link') and not isinstance(value.get('result'), dict):
+                        raise ValueError('Invalid capture result')
+                    if value['type'] == 'protocol' and not isinstance(value.get('message'), dict):
+                        raise ValueError('Invalid protocol result')
+                    results.put_nowait(value)
+                except (ValueError, TypeError, OSError, queue.Full):
+                    fault.set()
+                    return
         threading.Thread(target=read_output,args=(self.process.stdout,),daemon=True).start()
         threading.Thread(target=read_output,args=(self.process.stderr,True),daemon=True).start()
     def submit(self, job):
@@ -90,17 +119,19 @@ class DecoderQueue:
                 self.ready = True
                 continue
             if kind == 'decode_start': self.active_at = time.monotonic()
-            elif kind == 'beacon':
+            elif kind in ('beacon', 'link'):
                 self.pending = max(0, self.pending-1)
                 self.active_at = None
                 result = value.get('result', {})
                 self.headers += bool(result.get('header_crc_ok'))
-                self.valid += bool(result.get('header_crc_ok') and result.get('payload_crc_ok') and result.get('payload_decoded'))
+                self.valid += bool(kind == 'beacon' and result.get('header_crc_ok') and result.get('payload_crc_ok') and result.get('payload_decoded'))
+            elif kind == 'protocol':
+                self.messages += 1
             self.event(kind, **value)
         timed_out = self.active_at and time.monotonic()-self.active_at > 45
         startup_failed = not self.ready and time.monotonic()-self.start_at > 30
-        if check and (timed_out or startup_failed or self.process.poll() is not None):
-            self.event('error', message='Decoder stopped or timed out; raw captures retained; restarting worker')
+        if check and (timed_out or startup_failed or self.worker_fault.is_set() or self.process.poll() is not None):
+            self.event('error', message='Decoder stopped, exceeded output limits or timed out; raw captures retained; restarting protocol session')
             self.deferred += self.pending
             self.pending = 0
             self.close()
@@ -132,7 +163,7 @@ class LiveScope:
         identity = s.line('*IDN?')
         if not identity.startswith('OpenOSC,'): raise ValueError('Expected OpenOSC; refusing scope control')
         self.capabilities = s.line('SYST:CAP?')
-        if 'CAPTURE' not in self.capabilities: raise ValueError('Install PLC-CAP1 firmware with capture metadata first')
+        if 'CAPTURE' not in self.capabilities: raise ValueError('Install CP-PWM2 / PLC-CAP1 firmware with capture metadata first')
         self.initial_state = s.line('TRIG:STAT?')
         self.original = {key:s.line(key+'?') for key in SETTINGS}
         write_json(a.output/'original-settings.json', dict(identity=identity, capabilities=self.capabilities,
@@ -172,7 +203,7 @@ def main():
     ap.add_argument('--channel',type=int,choices=(1,2),default=2)
     ap.add_argument('--output',type=Path,required=True)
     ap.add_argument('--decoder-dir',type=Path,required=True)
-    ap.add_argument('--depth',type=int,choices=(65536,131072,262144,524288),default=262144)
+    ap.add_argument('--depth',type=int,choices=(65536,131072,262144,524288),default=524288)
     ap.add_argument('--scale',type=float,choices=(1,2,2.5,5,10),default=2.5)
     ap.add_argument('--offset',type=float,default=-4.25)
     ap.add_argument('--coupling',choices=('AC','DC'),default='AC')
@@ -215,7 +246,7 @@ def main():
                 if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
                 if time.monotonic()-last_status>=1:
                     event('status',message='Waiting for negative pulse',captured=count,queued=decoder.pending,
-                          deferred=decoder.deferred,valid_beacons=decoder.valid)
+                          deferred=decoder.deferred,valid_beacons=decoder.valid,protocol_messages=decoder.messages)
                     last_status=time.monotonic()
                 stop.wait(.02)
             if stop.is_set(): break
@@ -233,7 +264,7 @@ def main():
                 transfer_s=transfer,capture_metadata_csv=cap,forced_by_collector=False,trigger_proven=False),a.channel)
             path=a.output/f"{count:04d}_seq{metadata['sequence']}.f32"
             queued=decoder.submit(dict(path=str(path),sequence=metadata['sequence'],
-                received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz']))
+                received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz'],channel=a.channel))
             event('capture',path=str(path),sequence=metadata['sequence'],received_utc=metadata['received_utc'],
                   sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
                   queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred)

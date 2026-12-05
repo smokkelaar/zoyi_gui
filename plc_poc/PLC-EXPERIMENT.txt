@@ -1,11 +1,11 @@
-ZOYI PLC / BEACON PROEF - 5 december 2026
+ZOYI PLC / HLC PROEF - 5 december 2026
 
 Live in de Windows-app
 1. Laat USB en de bestaande CP-meetaansluiting aangesloten. Start zoyi_gui.exe
    en verbind de scope via Connect. Gebruik het 200 MHz-profiel voor USB-data.
 2. Open More > PLC / HPGP decoder (experimental). Kies Physical input CH2 voor
    de gebruikte opstelling; CH1 kan ook worden geselecteerd.
-3. Klik Start live Beacons. De app pauzeert de normale golfvormweergave en
+3. Klik Start live PLC / HLC. De app pauzeert de normale golfvormweergave en
    sluit eerst zijn eigen USB-verbinding. Daarna krijgt de live-ontvanger
    dezelfde geselecteerde COM-poort. Automatisch opnieuw verbinden is tijdens
    de live-sessie geblokkeerd.
@@ -25,7 +25,8 @@ Live in de Windows-app
 
 De tabeltijd is de lokale pc-ontvangsttijd met milliseconden. Het is geen
 precieze radio-zendtijd; de UTC-ontvangsttijd blijft in de details en metadata.
-De app decodeert HPGP Beacons, geen SLAC- of ISO 15118-applicatiegesprekken.
+De app decodeert Beacons, SLAC en ondersteunde ISO 15118-2 / DIN-berichten.
+Zie HLC-README.txt voor het nieuwe protocoltabblad, demo, encryptie en grenzen.
 
 Opnamen, wachtrij en opnieuw onderzoeken
 Elke live-sessie krijgt een eigen map onder Documents/Zoyi PLC PoC captures:
@@ -55,7 +56,7 @@ resultaat bruikbaar om later opnieuw te onderzoeken.
 Verbeterde live-instelling voor deze meetopstelling
 CH2, 1x, AC, 2.5 V/div, verticale offset -4.25 V; CH1 uit; interleave uit.
 Negatieve puls onder -5.2 V, korter dan 500 ns, triggerpositie 25 procent.
-256 Ki samples aangevraagd; de werkelijk geleverde lengte en samplerate
+512 Ki samples aangevraagd; de werkelijk geleverde lengte en samplerate
 worden uit de metadata gelezen. Eerder werd hier 100 MS/s gemeten en leverde
 een aanvraag van 262144 samples 258048 samples op.
 Na instellen loopt acquisitie twee seconden om de analoge koppeling te laten
@@ -96,7 +97,7 @@ python plc_poc/run_session.py --port COM3 --channel 2 --captures 20 --depth 6553
 Korter opnemen geeft snellere overdracht, maar kan een pakket afsnijden.
 
 Firmware en installatie
-OpenOSC-Firmware-ZT703S-PLC-CAP1.OSC is al op deze scope geinstalleerd. Voor
+OpenOSC-Firmware-ZT703S-CP-PWM2.OSC is al op deze scope geinstalleerd. Voor
 deze verbetering van de Windows-app hoeft geen nieuwe firmware te worden
 geflasht. CP-decoding blijft aanwezig. WAV:CAP? levert opname-metadata;
 SYST:CAP? noemt CAPTURE. Het algemene versienummer blijft 0.23.4.

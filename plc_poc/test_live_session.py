@@ -255,5 +255,32 @@ class DecoderQueueTests(unittest.TestCase):
         self.assertEqual(0, self.decoder.pending)
         self.assertTrue(any(kind == 'error' for kind, _ in self.events))
 
+    def test_link_completes_capture_but_protocol_events_do_not_count_as_beacons(self):
+        self.decoder.submit(self.job())
+        self.decoder.results.put(dict(type='link',result=dict(header_crc_ok=True,payload_crc_ok=True,payload_decoded=True)))
+        for _ in range(3):self.decoder.results.put(dict(type='protocol',message=dict(protocol='SLAC')))
+        self.decoder.poll()
+        self.assertEqual(self.decoder.pending,0)
+        self.assertEqual(self.decoder.headers,1)
+        self.assertEqual(self.decoder.valid,0)
+        self.assertEqual(self.decoder.messages,3)
+
+    def test_malformed_worker_objects_are_rejected_and_restarted(self):
+        stream=self.processes[0].stdout
+        stream.write('[1,2,3]\n');stream.seek(0)
+        HeldThread.instances[0].run()
+        self.assertTrue(self.decoder.worker_fault.is_set())
+        self.decoder.poll()
+        self.assertEqual(len(self.processes),2)
+
+    def test_worker_lines_and_event_queue_are_bounded(self):
+        for output in ('x'*(live.MAX_WORKER_LINE+1),'{"type":"worker_ready"}\n'*129):
+            stream=self.processes[-1].stdout
+            stream.write(output);stream.seek(0)
+            HeldThread.instances[-2].run()
+            self.assertTrue(self.decoder.worker_fault.is_set())
+            self.assertLessEqual(self.decoder.results.qsize(),128)
+            self.decoder.poll()
+
 
 if __name__ == '__main__': unittest.main()

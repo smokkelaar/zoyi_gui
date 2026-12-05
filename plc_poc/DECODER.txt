@@ -1,3 +1,10 @@
+SLAC / ISO 15118 extension (5 December 2026)
+
+The live worker now uses decode_link.py -> persistent LinkSession ->
+ProtocolSession. See HLC-README.txt for the protocol UI, offline demo/replay,
+validated layers, encryption limits and tests. The standalone Beacon and
+header-only scripts below remain available for focused diagnostics.
+
 PLC PHY header and full Beacon decoders
 
 Full Beacon decoding and live monitoring (5 December 2026)

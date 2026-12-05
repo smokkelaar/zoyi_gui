@@ -36,3 +36,9 @@ The live tests require python on PATH. The fake backend uses only Python's
 standard library and never opens a serial port. No actual decoder, RF signal
 or hardware is needed; real reception and decoder correctness are tested
 separately. The manual decoder remains logically busy during capture tests.
+
+SLAC / ISO 15118 extension:
+The same target also checks the separate bounded protocol table, source
+packet timestamps, inferred/partial/encrypted labels, preserved selection,
+real replay_session.py JSONL replay and synthetic-demo labeling. Replay is a
+separate read-only subprocess; tests assert no USB ownership changes.

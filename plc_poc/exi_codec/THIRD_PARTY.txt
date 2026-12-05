@@ -1,0 +1,39 @@
+Bundled EXI codec source provenance (5 December 2026)
+
+1. EVerest/libcbv2g
+   https://github.com/EVerest/libcbv2g
+   Commit 03350be048b35b179905129005a97144a4bdcf93
+   https://github.com/EVerest/libcbv2g/tree/03350be048b35b179905129005a97144a4bdcf93
+   Apache-2.0; license: vendor/libcbv2g/LICENSE
+   Copyright chargebyte GmbH and Contributors to EVerest.
+   Included subset: common EXI runtime, app_handshake, iso_2 and din headers
+   and generated C codecs. Upstream files are unchanged.
+
+2. IdahoLabResearch/EXPy
+   https://github.com/IdahoLabResearch/EXPy
+   Commit 53ca2d0a211fa7a5582cae5d9d807fc88ac4d0d1
+   https://github.com/IdahoLabResearch/EXPy/tree/53ca2d0a211fa7a5582cae5d9d807fc88ac4d0d1
+   Apache-2.0; license: vendor/expy/LICENSE
+   Copyright 2025, Battelle Energy Alliance, LLC.
+   Included subset: codegen/parser.py, emitter.py, __init__.py, common.hpp
+   and common.cpp. Used to generate schema-to-JSON serializers. The local
+   build script supplies namespaces, enum labels and a bounded CLI wrapper.
+   No upstream Python package installation is required.
+
+3. nlohmann/json
+   https://github.com/nlohmann/json/tree/v3.12.0
+   Version 3.12.0, single_include/nlohmann/json.hpp
+   MIT; license: vendor/nlohmann/LICENSE.MIT
+   Copyright Niels Lohmann. Header unchanged.
+
+Wire-format references (not runtime dependencies):
+- EVerest/libslac include/slac/slac.hpp
+  https://github.com/EVerest/libslac/blob/main/include/slac/slac.hpp
+- Qualcomm Atheros open-plc-utils slac/slac.h, slac/pev_cm_set_key.c,
+  mme/homeplug.h. The EVerest fragmentation-header order is used.
+  https://github.com/qca/open-plc-utils/tree/master/slac
+- EVerest/libcbv2g include/cbv2g and tests/din/session_setup.cpp
+  https://github.com/EVerest/libcbv2g/blob/03350be048b35b179905129005a97144a4bdcf93/tests/din/session_setup.cpp
+
+The bundled runtime performs passive decoding only. License notices for source
+and binary distributions must remain with the app's exi_codec directory.

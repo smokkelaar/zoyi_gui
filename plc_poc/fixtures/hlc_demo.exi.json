@@ -1,0 +1,647 @@
+{
+  "synthetic": true,
+  "description": "Generate synthetic, checksummed Ethernet traffic with REAL encoded EXI.\n\nThis is an offline decoder demonstration, not an actual vehicle recording or\na complete standards-conformance charging session. No packets are transmitted.\n",
+  "messages": [
+    {
+      "schema": "SAP",
+      "name": "supportedAppProtocolReq",
+      "hex": "8000ebab9371d34b9b79d189a98989c1d191d191818999d26b9b3a232b30020000040040",
+      "document": {
+        "supportedAppProtocolReq": {
+          "AppProtocol": {
+            "arrayLen": 1,
+            "array": [
+              {
+                "ProtocolNamespace": {
+                  "charactersLen": 27,
+                  "characters": [
+                    117,
+                    114,
+                    110,
+                    58,
+                    105,
+                    115,
+                    111,
+                    58,
+                    49,
+                    53,
+                    49,
+                    49,
+                    56,
+                    58,
+                    50,
+                    58,
+                    50,
+                    48,
+                    49,
+                    51,
+                    58,
+                    77,
+                    115,
+                    103,
+                    68,
+                    101,
+                    102
+                  ]
+                },
+                "VersionNumberMajor": 2,
+                "VersionNumberMinor": 0,
+                "SchemaID": 1,
+                "Priority": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "schema": "SAP",
+      "name": "supportedAppProtocolRes",
+      "hex": "80400040",
+      "document": {
+        "supportedAppProtocolRes": {
+          "ResponseCode": 0,
+          "SchemaID": 1
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "SessionSetupReq",
+      "hex": "8098020048d159e26af37bd1d01808000000000400",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "SessionSetupReq": {
+              "EVCCID": {
+                "bytesLen": 6,
+                "bytes": [
+                  2,
+                  0,
+                  0,
+                  0,
+                  0,
+                  1
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "SessionSetupRes",
+      "hex": "8098020048d159e26af37bd1e0203d1114a91115353ca914c0c0c0c480",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "SessionSetupRes": {
+              "ResponseCode": 1,
+              "EVSEID": {
+                "charactersLen": 13,
+                "characters": [
+                  68,
+                  69,
+                  42,
+                  68,
+                  69,
+                  77,
+                  79,
+                  42,
+                  69,
+                  48,
+                  48,
+                  48,
+                  49
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "ServiceDiscoveryReq",
+      "hex": "8098020048d159e26af37bd1b8",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "ServiceDiscoveryReq": {}
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "AuthorizationReq",
+      "hex": "8098020048d159e26af37bd008",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "AuthorizationReq": {}
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "AuthorizationRes",
+      "hex": "8098020048d159e26af37bd0100000",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "AuthorizationRes": {
+              "ResponseCode": 0,
+              "EVSEProcessing": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "ChargeParameterDiscoveryReq",
+      "hex": "8098020048d159e26af37bd0948a4006006183e88c40c20320",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "ChargeParameterDiscoveryReq": {
+              "RequestedEnergyTransferMode": 2,
+              "DC_EVChargeParameter": {
+                "DC_EVStatus": {
+                  "EVReady": 1,
+                  "EVErrorCode": 0,
+                  "EVRESSSOC": 48
+                },
+                "EVMaximumCurrentLimit": {
+                  "Value": 125,
+                  "Unit": 3,
+                  "Multiplier": 0
+                },
+                "EVMaximumVoltageLimit": {
+                  "Value": 450,
+                  "Unit": 4,
+                  "Multiplier": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "CableCheckReq",
+      "hex": "8098020048d159e26af37bd031001800",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "CableCheckReq": {
+              "DC_EVStatus": {
+                "EVReady": 1,
+                "EVErrorCode": 0,
+                "EVRESSSOC": 48
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "PreChargeReq",
+      "hex": "8098020048d159e26af37bd1710018018811c06061801000",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "PreChargeReq": {
+              "DC_EVStatus": {
+                "EVReady": 1,
+                "EVErrorCode": 0,
+                "EVRESSSOC": 48
+              },
+              "EVTargetVoltage": {
+                "Value": 398,
+                "Unit": 4,
+                "Multiplier": 0
+              },
+              "EVTargetCurrent": {
+                "Value": 2,
+                "Unit": 3,
+                "Multiplier": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "PowerDeliveryReq",
+      "hex": "8098020048d159e26af37bd150000600",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "PowerDeliveryReq": {
+              "ChargeProgress": 0,
+              "SAScheduleTupleID": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "CurrentDemandReq",
+      "hex": "8098020048d159e26af37bd0d10018010618004410c409003000",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "CurrentDemandReq": {
+              "DC_EVStatus": {
+                "EVReady": 1,
+                "EVErrorCode": 0,
+                "EVRESSSOC": 48
+              },
+              "EVTargetCurrent": {
+                "Value": 320,
+                "Unit": 3,
+                "Multiplier": -1
+              },
+              "EVTargetVoltage": {
+                "Value": 400,
+                "Unit": 4,
+                "Multiplier": 0
+              },
+              "ChargingComplete": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "CurrentDemandRes",
+      "hex": "8098020048d159e26af37bd0e000000020408409b1f020c2f80800060f44452a44454d4f2a45303030310008",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "CurrentDemandRes": {
+              "ResponseCode": 0,
+              "DC_EVSEStatus": {
+                "NotificationMaxDelay": 0,
+                "EVSENotification": 0,
+                "EVSEStatusCode": 1,
+                "EVSEIsolationStatus": 1
+              },
+              "EVSEPresentVoltage": {
+                "Value": 3995,
+                "Unit": 4,
+                "Multiplier": -1
+              },
+              "EVSEPresentCurrent": {
+                "Value": 318,
+                "Unit": 3,
+                "Multiplier": -1
+              },
+              "EVSECurrentLimitAchieved": 0,
+              "EVSEVoltageLimitAchieved": 0,
+              "EVSEPowerLimitAchieved": 0,
+              "EVSEID": {
+                "charactersLen": 13,
+                "characters": [
+                  68,
+                  69,
+                  42,
+                  68,
+                  69,
+                  77,
+                  79,
+                  42,
+                  69,
+                  48,
+                  48,
+                  48,
+                  49
+                ]
+              },
+              "SAScheduleTupleID": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "ChargingStatusReq",
+      "hex": "8098020048d159e26af37bd0b0",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "ChargingStatusReq": {
+              "_unused": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "ChargingStatusRes",
+      "hex": "8098020048d159e26af37bd0c0003d1114a91115353ca914c0c0c0c40000c30102000000",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "ChargingStatusRes": {
+              "ResponseCode": 0,
+              "EVSEID": {
+                "charactersLen": 13,
+                "characters": [
+                  68,
+                  69,
+                  42,
+                  68,
+                  69,
+                  77,
+                  79,
+                  42,
+                  69,
+                  48,
+                  48,
+                  48,
+                  49
+                ]
+              },
+              "SAScheduleTupleID": 1,
+              "EVSEMaxCurrent": {
+                "Value": 16,
+                "Unit": 3,
+                "Multiplier": 0
+              },
+              "AC_EVSEStatus": {
+                "NotificationMaxDelay": 0,
+                "EVSENotification": 0,
+                "RCD": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "SessionStopReq",
+      "hex": "8098020048d159e26af37bd1f000",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "SessionStopReq": {
+              "ChargingSession": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "ISO2",
+      "name": "SessionStopRes",
+      "hex": "8098020048d159e26af37bd20000",
+      "document": {
+        "V2G_Message": {
+          "Header": {
+            "SessionID": {
+              "bytesLen": 8,
+              "bytes": [
+                1,
+                35,
+                69,
+                103,
+                137,
+                171,
+                205,
+                239
+              ]
+            }
+          },
+          "Body": {
+            "SessionStopRes": {
+              "ResponseCode": 0
+            }
+          }
+        }
+      }
+    }
+  ]
+}

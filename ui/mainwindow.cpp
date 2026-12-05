@@ -60,6 +60,7 @@
 #include <QStyle>
 #include <QThread>
 #include <QTableWidget>
+#include <QTabWidget>
 #include <QTime>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -145,7 +146,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         m_saveMenu->addAction(tr("Shown frame (CSV)..."), this, [this] { saveCsv(false); });
         m_saveMenu->addAction(tr("Whole record (CSV)..."), this, [this] { saveCsv(true); });
         m_deviceAct = menu->addAction(tr("Device..."), this, &MainWindow::showDeviceInfo);
-        auto *plcAct = menu->addAction(tr("PLC / HPGP decoder (experimental)..."));
+        auto *plcAct = menu->addAction(tr("PLC / SLAC / ISO 15118 (experimental)..."));
         connect(plcAct, &QAction::triggered, this, &MainWindow::showPlcPanel);
         m_calAct = menu->addAction(tr("Scope calibration guide..."), this, [this] {
             m_cal->show();
@@ -298,7 +299,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_analysisDock->setWidget(m_analysis);
     addDockWidget(Qt::RightDockWidgetArea, m_analysisDock);
     m_analysisDock->hide();
-    m_plcDock = new QDockWidget(tr("PLC / HPGP decoder (experimental)"), this);
+    m_plcDock = new QDockWidget(tr("PLC / SLAC / ISO 15118 (experimental)"), this);
     m_plcDock->setObjectName(QStringLiteral("plcPocDock"));
     m_plcDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea
                                | Qt::BottomDockWidgetArea);
@@ -306,10 +307,9 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     auto *plcLayout = new QVBoxLayout(plcBody);
     plcLayout->setContentsMargins(8, 8, 8, 8);
     auto *plcHelp = new QLabel(
-        tr("Start live monitoring to capture and decode HPGP Beacons automatically. The waveform connection pauses while the monitor owns USB; "
-           "Stop restores the scope settings before reconnecting. All raw captures and results are saved. "
-           "A verified Beacon requires header CRC24 and payload CRC32; it is not an ISO 15118 application message. "
-           "Use a suitable CP/PLC measurement coupling: AC coupling alone does not remove CP PWM."),
+        tr("Live monitoring receives HomePlug Beacons and attempts SLAC and ISO 15118 decoding from complete packets. "
+           "The waveform connection pauses while the monitor owns USB; Stop restores the scope settings. "
+           "Encrypted or incomplete messages are labelled explicitly. Open a saved packet capture to inspect a session without the scope."),
         plcBody);
     plcHelp->setWordWrap(true);
     plcLayout->addWidget(plcHelp);
@@ -325,17 +325,33 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         QSettings().setValue(QStringLiteral("plc/channel"), index);
     });
     auto *plcLiveButtons = new QHBoxLayout;
-    m_plcLiveStart = new QPushButton(tr("Start live Beacons"), plcBody);
+    m_plcLiveStart = new QPushButton(tr("Start live PLC / HLC"), plcBody);
     m_plcLiveStop = new QPushButton(tr("Stop and restore"), plcBody);
+    m_plcReplay = new QPushButton(tr("Open capture..."), plcBody);
+    m_plcDemo = new QPushButton(tr("Demo session"), plcBody);
+    m_plcDemo->setToolTip(tr("Decode bundled synthetic SLAC / ISO 15118 examples. This does not receive traffic from the scope."));
     m_plcLiveStop->setEnabled(false);
     plcLiveButtons->addWidget(m_plcLiveStart);
     plcLiveButtons->addWidget(m_plcLiveStop);
+    plcLiveButtons->addWidget(m_plcReplay);
+    plcLiveButtons->addWidget(m_plcDemo);
     plcLayout->addLayout(plcLiveButtons);
     connect(m_plcLiveStart, &QPushButton::clicked, this, &MainWindow::startPlcLive);
-    connect(m_plcLiveStop, &QPushButton::clicked, this, &MainWindow::stopPlcLive);
+    connect(m_plcLiveStop, &QPushButton::clicked, this, [this] {
+        if (m_plcReplayActive) stopPlcReplay(); else stopPlcLive();
+    });
+    connect(m_plcReplay, &QPushButton::clicked, this, &MainWindow::startPlcReplay);
+    connect(m_plcDemo, &QPushButton::clicked, this, [this] {
+        startPlcReplayFile(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("plc_poc/fixtures/hlc_demo.pcap")), true);
+    });
     m_plcLiveStatus = new QLabel(tr("Live monitor idle. Connect the scope, then press Start."), plcBody);
+    m_plcLiveStatus->setTextFormat(Qt::PlainText);
     m_plcLiveStatus->setWordWrap(true);
     plcLayout->addWidget(m_plcLiveStatus);
+    m_plcTabs = new QTabWidget(plcBody);
+    auto *capturePage = new QWidget(m_plcTabs);
+    auto *captureLayout = new QVBoxLayout(capturePage);
+    captureLayout->setContentsMargins(0, 4, 0, 0);
     m_plcLiveTable = new QTableWidget(0, 7, plcBody);
     m_plcLiveTable->setHorizontalHeaderLabels({tr("Received"), tr("Sequence"), tr("Result"), tr("Header CRC24"),
                                               tr("Payload CRC32"), tr("Network ID"), tr("Source TEI")});
@@ -348,16 +364,50 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_plcLiveTable->horizontalHeader()->setStretchLastSection(true);
     m_plcLiveTable->setMinimumHeight(150);
     m_plcLiveTable->setToolTip(tr("Latest 100 captures. Times are local PC receipt times, not precise packet transmit times. Select a row for details."));
-    plcLayout->addWidget(m_plcLiveTable, 2);
+    captureLayout->addWidget(m_plcLiveTable, 2);
     m_plcLiveDetails = new QPlainTextEdit(plcBody);
     m_plcLiveDetails->setReadOnly(true);
     m_plcLiveDetails->setPlaceholderText(tr("Select a capture to inspect verification, Beacon fields, quality and file paths."));
     m_plcLiveDetails->setMaximumHeight(120);
-    plcLayout->addWidget(m_plcLiveDetails);
+    captureLayout->addWidget(m_plcLiveDetails);
     connect(m_plcLiveTable, &QTableWidget::itemSelectionChanged, this, [this] {
         const auto *item = m_plcLiveTable->item(m_plcLiveTable->currentRow(), 0);
         m_plcLiveDetails->setPlainText(item ? item->data(Qt::UserRole).toString() : QString());
     });
+    auto *protocolPage = new QWidget(m_plcTabs);
+    auto *protocolLayout = new QVBoxLayout(protocolPage);
+    protocolLayout->setContentsMargins(0, 4, 0, 0);
+    m_plcProtocolCount = new QLabel(tr("No protocol messages yet. Missing packets or encryption can prevent decoding."), protocolPage);
+    m_plcProtocolCount->setTextFormat(Qt::PlainText);
+    m_plcProtocolCount->setWordWrap(true);
+    protocolLayout->addWidget(m_plcProtocolCount);
+    m_plcProtocolTable = new QTableWidget(0, 6, protocolPage);
+    m_plcProtocolTable->setHorizontalHeaderLabels({tr("Time"), tr("Protocol"), tr("Message"), tr("Direction"), tr("Status"), tr("Summary")});
+    m_plcProtocolTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_plcProtocolTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_plcProtocolTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_plcProtocolTable->setSortingEnabled(false);
+    m_plcProtocolTable->setWordWrap(false);
+    m_plcProtocolTable->verticalHeader()->hide();
+    m_plcProtocolTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    const int protocolWidths[] = {100, 105, 190, 160, 115, 300};
+    for (int c = 0; c < 6; ++c) m_plcProtocolTable->setColumnWidth(c, protocolWidths[c]);
+    m_plcProtocolTable->horizontalHeader()->setStretchLastSection(true);
+    m_plcProtocolTable->setMinimumHeight(190);
+    m_plcProtocolTable->setToolTip(tr("Latest 100 protocol messages. Selecting a row keeps it still while new messages arrive. Capture timestamps and full fields are retained in the details."));
+    protocolLayout->addWidget(m_plcProtocolTable, 2);
+    m_plcProtocolDetails = new QPlainTextEdit(protocolPage);
+    m_plcProtocolDetails->setReadOnly(true);
+    m_plcProtocolDetails->setPlaceholderText(tr("Select a message for decoded fields, endpoints, capture source, raw bytes and any limitations."));
+    m_plcProtocolDetails->setMinimumHeight(140);
+    protocolLayout->addWidget(m_plcProtocolDetails, 1);
+    connect(m_plcProtocolTable, &QTableWidget::itemSelectionChanged, this, [this] {
+        const auto *item = m_plcProtocolTable->item(m_plcProtocolTable->currentRow(), 0);
+        m_plcProtocolDetails->setPlainText(item ? item->data(Qt::UserRole).toString() : QString());
+    });
+    m_plcTabs->addTab(protocolPage, tr("SLAC / ISO 15118"));
+    m_plcTabs->addTab(capturePage, tr("RF captures / Beacons"));
+    plcLayout->addWidget(m_plcTabs, 3);
     plcLayout->addWidget(new QLabel(tr("Manual stopped captures (arm the scope yourself):"), plcBody));
     m_plcHighpass = new QCheckBox(tr("Filter CP PWM (1.8 MHz high-pass)"), plcBody);
     m_plcHighpass->setChecked(QSettings().value(QStringLiteral("plc/highpass"), true).toBool());
@@ -431,6 +481,29 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     connect(m_plcLiveStopNotice, &QTimer::timeout, this, [this] {
         m_plcLiveStatus->setText(tr("Still stopping. Waiting for USB to close and scope settings to restore; the app will stay open."));
         m_plcLog->appendPlainText(tr("Stop is taking longer than 45 s. The backend has not been killed; waiting for safe restoration."));
+    });
+    m_plcReplayProcess = new QProcess(this);
+    connect(m_plcReplayProcess, &QProcess::readyReadStandardOutput, this, [this] {
+        readPlcLive(m_plcReplayProcess->readAllStandardOutput());
+    });
+    connect(m_plcReplayProcess, &QProcess::readyReadStandardError, this, [this] {
+        const auto text = m_plcReplayProcess->readAllStandardError();
+        if (!text.isEmpty()) m_plcLog->appendPlainText(QString::fromUtf8(text.left(16384)));
+    });
+    connect(m_plcReplayProcess, &QProcess::started, this, [this] {
+        if (m_plcReplayStopping) m_plcReplayProcess->write("STOP\n");
+    });
+    connect(m_plcReplayProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            m_plcLog->appendPlainText(tr("Capture reader could not start: %1").arg(m_plcReplayProcess->errorString()));
+            finishPlcReplay(false);
+        }
+    });
+    connect(m_plcReplayProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this](int code, QProcess::ExitStatus exitStatus) {
+        readPlcLive(m_plcReplayProcess->readAllStandardOutput());
+        if (!m_plcLiveBuffer.isEmpty()) readPlcLive(QByteArray("\n"));
+        finishPlcReplay(code == 0 && exitStatus == QProcess::NormalExit && m_plcReplaySawStopped);
     });
     m_plcProcess = new QProcess(this);
     m_plcProcess->setProcessChannelMode(QProcess::MergedChannels);
@@ -876,6 +949,12 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_plcReplayActive) {
+        m_plcReplayCloseAfter = true;
+        stopPlcReplay();
+        event->ignore();
+        return;
+    }
     if (m_plcLiveActive) {
         m_plcLiveCloseAfter = true;
         stopPlcLive();
@@ -1701,9 +1780,103 @@ QStringList MainWindow::plcLiveArguments(const QString &appDir, const QString &p
             QDir(appDir).filePath(QStringLiteral("plc_poc/hpgp-emis-rx"))};
 }
 
+QStringList MainWindow::plcReplayArguments(const QString &appDir, const QString &input, const QString &output)
+{
+    return {QStringLiteral("-u"), QDir(appDir).filePath(QStringLiteral("plc_poc/replay_session.py")),
+            QStringLiteral("--input"), input, QStringLiteral("--output"), output};
+}
+
+void MainWindow::startPlcReplay()
+{
+    if (m_plcLiveActive || m_plcReplayActive) return;
+    const QString input = QFileDialog::getOpenFileName(this, tr("Open PLC / HLC packet capture"),
+        QSettings().value(QStringLiteral("plc/replayDirectory"), plcCaptureDirectory()).toString(),
+        tr("Packet captures and event logs (*.pcap *.pcapng *.jsonl);;All files (*)"));
+    if (input.isEmpty()) return;
+    QSettings().setValue(QStringLiteral("plc/replayDirectory"), QFileInfo(input).absolutePath());
+    startPlcReplayFile(input);
+}
+
+void MainWindow::startPlcReplayFile(const QString &input, bool demo)
+{
+    if (m_plcLiveActive || m_plcReplayActive) return;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!QFileInfo::exists(QDir(appDir).filePath(QStringLiteral("plc_poc/replay_session.py"))) || !QFileInfo::exists(input)) {
+        m_plcLiveStatus->setText(tr("Capture reader or input file missing. Keep the plc_poc folder beside zoyi_gui.exe."));
+        return;
+    }
+    if (!QDir().mkpath(plcCaptureDirectory())) {
+        m_plcLiveStatus->setText(tr("Could not create the saved-captures folder."));
+        return;
+    }
+    m_plcLiveOutput = QDir(plcCaptureDirectory()).filePath(QStringLiteral("replay_%1_%2")
+        .arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz")),
+             QUuid::createUuid().toString(QUuid::Id128).left(8)));
+    QStringList arguments = plcReplayArguments(appDir, input, m_plcLiveOutput);
+    if (demo) arguments << QStringLiteral("--demo");
+    beginPlcReplay(QStringLiteral("python"), arguments);
+}
+
+void MainWindow::beginPlcReplay(const QString &program, const QStringList &arguments)
+{
+    if (m_plcLiveActive || m_plcReplayActive) return;
+    m_plcReplayActive = true;
+    m_plcReplayStopping = m_plcReplayCloseAfter = m_plcReplaySawStopped = false;
+    m_plcProtocolDemo = arguments.contains(QStringLiteral("--demo"));
+    ++m_plcReplayGeneration;
+    m_plcLiveBuffer.clear();
+    m_plcLiveDropLine = false;
+    m_plcProtocolMessages = 0;
+    m_plcProtocolTable->setRowCount(0);
+    m_plcProtocolDetails->clear();
+    m_plcProtocolCount->setText(m_plcProtocolDemo ? tr("SYNTHETIC DEMO — examples from a file, not live charging traffic.")
+                                               : tr("Reading a saved capture. Packet times come from the capture file."));
+    m_plcLiveCaptured = m_plcLiveVerified = m_plcLiveHeaders = 0;
+    m_plcLiveTable->setRowCount(0);
+    m_plcLiveDetails->clear();
+    m_plcTabs->setCurrentIndex(0);
+    m_plcNext->setChecked(false);
+    m_plcContinuous->setChecked(false);
+    updatePlcLiveControls();
+    m_plcLiveStatus->setText(tr("Reading saved capture; scope connection remains available."));
+    m_plcReplayProcess->setProgram(program);
+    m_plcReplayProcess->setArguments(arguments);
+    m_plcReplayProcess->start();
+}
+
+void MainWindow::stopPlcReplay()
+{
+    if (!m_plcReplayActive || m_plcReplayStopping) return;
+    m_plcReplayStopping = true;
+    updatePlcLiveControls();
+    m_plcLiveStatus->setText(tr("Stopping capture reader..."));
+    if (m_plcReplayProcess->state() == QProcess::Running) m_plcReplayProcess->write("STOP\n");
+    // This process only reads saved files; unlike live acquisition it owns no USB
+    // state to restore. Bound shutdown even if a damaged capture stalls a parser.
+    const unsigned generation = m_plcReplayGeneration;
+    QTimer::singleShot(5000, this, [this, generation] {
+        if (!m_plcReplayActive || m_plcReplayGeneration != generation) return;
+        m_plcReplayProcess->terminate();
+        QTimer::singleShot(1000, this, [this, generation] {
+            if (m_plcReplayActive && m_plcReplayGeneration == generation) m_plcReplayProcess->kill();
+        });
+    });
+}
+
+void MainWindow::finishPlcReplay(bool completed)
+{
+    if (!m_plcReplayActive) return;
+    m_plcReplayActive = false;
+    updatePlcLiveControls();
+    m_plcLiveStatus->setText(completed && !m_plcReplayStopping
+        ? tr("Capture reader finished: %1 protocol messages. Details and results remain available.").arg(m_plcProtocolMessages)
+        : tr("Capture reader stopped before completion. %1 protocol messages retained; see the log for details.").arg(m_plcProtocolMessages));
+    if (m_plcReplayCloseAfter) QTimer::singleShot(0, this, &QWidget::close);
+}
+
 void MainWindow::startPlcLive()
 {
-    if (m_plcLiveActive) return;
+    if (m_plcLiveActive || m_plcReplayActive) return;
     if (m_voltageOptimization[0].pending || m_voltageOptimization[1].pending) {
         m_plcLiveStatus->setText(tr("Wait for Optimize to finish before starting live monitoring."));
         return;
@@ -1735,7 +1908,7 @@ void MainWindow::startPlcLive()
 
 void MainWindow::beginPlcLive(const QString &program, const QStringList &arguments, const QString &port)
 {
-    if (m_plcLiveActive) return;
+    if (m_plcLiveActive || m_plcReplayActive) return;
     m_plcLivePort = port;
     m_plcLiveReconnect = m_online;
     m_plcLiveActive = m_plcLiveWaitingForClose = true;
@@ -1744,6 +1917,11 @@ void MainWindow::beginPlcLive(const QString &program, const QStringList &argumen
     m_plcLiveCaptured = m_plcLiveVerified = m_plcLiveHeaders = 0;
     m_plcLiveTable->setRowCount(0);
     m_plcLiveDetails->clear();
+    m_plcProtocolMessages = 0;
+    m_plcProtocolDemo = false;
+    m_plcProtocolTable->setRowCount(0);
+    m_plcProtocolDetails->clear();
+    m_plcProtocolCount->setText(tr("Waiting for SLAC or ISO 15118 traffic. Missing packets or encryption can prevent decoding."));
     m_plcLiveProcess->setProgram(program);
     m_plcLiveProcess->setArguments(arguments);
     m_plcNext->setChecked(false);
@@ -1764,7 +1942,7 @@ void MainWindow::beginPlcLive(const QString &program, const QStringList &argumen
     m_mode->setEnabled(false);
     updatePlcLiveControls();
     m_plcLiveStatus->setText(tr("Releasing %1 for live capture...").arg(port));
-    m_plcLog->appendPlainText(tr("Starting live Beacon monitor on %1. Session: %2").arg(port, m_plcLiveOutput));
+    m_plcLog->appendPlainText(tr("Starting live PLC / HLC monitor on %1. Session: %2").arg(port, m_plcLiveOutput));
     // Both calls are queued to the same worker. Python starts only after closed(),
     // so buffered frame requests cannot overlap the new serial owner.
     emit wantPumpStop();
@@ -1774,13 +1952,17 @@ void MainWindow::beginPlcLive(const QString &program, const QStringList &argumen
 void MainWindow::updatePlcLiveControls()
 {
     const bool active = m_plcLiveActive;
-    m_plcLiveStart->setEnabled(!active);
-    m_plcLiveStop->setEnabled(active && !m_plcLiveStopping);
-    m_plcChannel->setEnabled(!active);
-    m_plcNext->setEnabled(!active);
-    m_plcContinuous->setEnabled(!active);
-    m_plcHighpass->setEnabled(!active);
-    m_plcBeacon->setEnabled(!active);
+    const bool busy = active || m_plcReplayActive;
+    m_plcLiveStart->setEnabled(!busy);
+    m_plcReplay->setEnabled(!busy);
+    m_plcDemo->setEnabled(!busy);
+    m_plcLiveStop->setEnabled((active && !m_plcLiveStopping) || (m_plcReplayActive && !m_plcReplayStopping));
+    m_plcLiveStop->setText(m_plcReplayActive ? tr("Stop reading") : tr("Stop and restore"));
+    m_plcChannel->setEnabled(!busy);
+    m_plcNext->setEnabled(!busy);
+    m_plcContinuous->setEnabled(!busy);
+    m_plcHighpass->setEnabled(!busy);
+    m_plcBeacon->setEnabled(!busy);
     m_connect->setEnabled(!active);
     m_ports->setEnabled(!active && !m_online);
     m_refresh->setEnabled(!active && !m_online);
@@ -1821,8 +2003,8 @@ void MainWindow::finishPlcLive(bool safeToReconnect)
     }
     updatePlcLiveControls();
     m_plcLiveStatus->setText(safeToReconnect
-        ? tr("Live stopped. Saved %1 captures; %2 header CRCs OK; %3 complete Beacons verified.")
-            .arg(m_plcLiveCaptured).arg(m_plcLiveHeaders).arg(m_plcLiveVerified)
+        ? tr("Live stopped. Saved %1 captures; %2 header CRCs OK; %3 complete Beacons verified; %4 protocol messages.")
+            .arg(m_plcLiveCaptured).arg(m_plcLiveHeaders).arg(m_plcLiveVerified).arg(m_plcProtocolMessages)
         : tr("Live stopped without confirmed scope restoration. Inspect the scope settings before reconnecting. All saved files remain available."));
     setChipState(QStringLiteral("stop"), tr("OFFLINE"));
     setLinkChip(QStringLiteral("#64748b"), tr("not connected"));
@@ -1867,26 +2049,38 @@ void MainWindow::readPlcLive(const QByteArray &bytes)
 void MainWindow::handlePlcLiveEvent(const QJsonObject &event)
 {
     const QString type = event.value(QStringLiteral("type")).toString();
+    if (type == QStringLiteral("protocol")) {
+        handlePlcProtocolEvent(event);
+        return;
+    }
     if (type == QStringLiteral("stopped")) {
+        if (m_plcReplayActive) {
+            m_plcReplaySawStopped = !event.value(QStringLiteral("failed")).toBool();
+            return; // A file reader never owns a scope connection to restore.
+        }
         m_plcLiveSawStopped = true;
         m_plcLiveRestored = event.value(QStringLiteral("restored")).toBool();
         return; // Wait for process exit as well before taking back the port.
     }
-    if (type == QStringLiteral("error")) {
+    if (type == QStringLiteral("worker_diagnostic")) {
+        m_plcLog->appendPlainText(tr("Decoder: %1").arg(event.value(QStringLiteral("message")).toString().left(16384)));
+        return;
+    }
+    if (type == QStringLiteral("error") || type == QStringLiteral("warning")) {
         const QString message = event.value(QStringLiteral("message")).toString();
         m_plcLog->appendPlainText(tr("Live error: %1").arg(message));
         m_plcLiveStatus->setText(message);
         return;
     }
     if (type == QStringLiteral("status")) {
-        const QString text = tr("%1 | Saved %2 | Header OK %3 | Verified %4 | Queue %5 | Kept for later %6")
+        const QString text = tr("%1 | Saved %2 | Header OK %3 | Beacons %4 | Queue %5 | Kept for later %6 | Messages %7")
             .arg(event.value(QStringLiteral("message")).toString()).arg(m_plcLiveCaptured)
             .arg(m_plcLiveHeaders).arg(m_plcLiveVerified).arg(event.value(QStringLiteral("queued")).toInt())
-            .arg(event.value(QStringLiteral("deferred")).toInt());
+            .arg(event.value(QStringLiteral("deferred")).toInt()).arg(m_plcProtocolMessages);
         m_plcLiveStatus->setText(text);
         return;
     }
-    if (type != QStringLiteral("capture") && type != QStringLiteral("beacon") && type != QStringLiteral("decode_start")) return;
+    if (type != QStringLiteral("capture") && type != QStringLiteral("beacon") && type != QStringLiteral("link") && type != QStringLiteral("decode_start")) return;
     const QString path = event.value(QStringLiteral("path")).toString();
     if (path.isEmpty()) return;
     int row = -1;
@@ -1902,7 +2096,7 @@ void MainWindow::handlePlcLiveEvent(const QJsonObject &event)
     }
     auto *first = m_plcLiveTable->item(row, 0);
     QJsonObject details = QJsonDocument::fromJson(first->data(Qt::UserRole).toString().toUtf8()).object();
-    const bool wasDecoded = details.contains(QStringLiteral("beacon"));
+    const bool wasDecoded = details.contains(QStringLiteral("beacon")) || details.contains(QStringLiteral("link"));
     details.insert(type, event);
     first->setData(Qt::UserRole, QString::fromUtf8(QJsonDocument(details).toJson(QJsonDocument::Indented)));
     first->setData(Qt::UserRole + 1, path);
@@ -1940,6 +2134,95 @@ void MainWindow::handlePlcLiveEvent(const QJsonObject &event)
     }
     if (m_plcLiveTable->currentRow() == row) m_plcLiveDetails->setPlainText(first->data(Qt::UserRole).toString());
     // Do not move the selection or scroll position: a user reading a row keeps it still.
+}
+
+void MainWindow::handlePlcProtocolEvent(const QJsonObject &event)
+{
+    if (!event.value(QStringLiteral("message")).isObject()) return;
+    const QJsonObject message = event.value(QStringLiteral("message")).toObject();
+    const QString protocol = message.value(QStringLiteral("protocol")).toString().trimmed();
+    const QString name = message.value(QStringLiteral("name")).toString().trimmed();
+    if (protocol.isEmpty() || name.isEmpty()) return;
+    const auto eventId = event.value(QStringLiteral("event_id"));
+    const QString id = eventId.isDouble() ? QString::number(eventId.toDouble(), 'g', 17) : eventId.toString();
+    int row = -1;
+    if (!id.isEmpty()) {
+        for (int i = 0; i < m_plcProtocolTable->rowCount(); ++i)
+            if (m_plcProtocolTable->item(i, 0)->data(Qt::UserRole + 1).toString() == id) { row = i; break; }
+    }
+    if (row < 0) {
+        if (m_plcProtocolTable->rowCount() >= 100) {
+            const bool evictsSelection = m_plcProtocolTable->currentRow() == 0;
+            m_plcProtocolTable->removeRow(0);
+            if (evictsSelection) {
+                m_plcProtocolTable->setCurrentCell(-1, -1);
+                m_plcProtocolTable->clearSelection();
+                m_plcProtocolDetails->setPlainText(tr("The selected message left the latest 100 rows. It remains in the saved session log."));
+            }
+        }
+        row = m_plcProtocolTable->rowCount();
+        m_plcProtocolTable->insertRow(row);
+        for (int c = 0; c < 6; ++c) m_plcProtocolTable->setItem(row, c, new QTableWidgetItem);
+        ++m_plcProtocolMessages;
+    }
+    auto *first = m_plcProtocolTable->item(row, 0);
+    QString details = QString::fromUtf8(QJsonDocument(event).toJson(QJsonDocument::Indented));
+    if (details.size() > 128 * 1024)
+        details = details.left(128 * 1024) + tr("\n[Display truncated at 128 Ki characters; complete data remains in the saved session log.]");
+    first->setData(Qt::UserRole, details);
+    first->setData(Qt::UserRole + 1, id);
+    QString timestamp = event.value(QStringLiteral("received_utc")).toString();
+    if (timestamp.isEmpty()) timestamp = message.value(QStringLiteral("timestamp")).toString();
+    QDateTime parsed = QDateTime::fromString(timestamp, Qt::ISODateWithMs);
+    if (!parsed.isValid() && message.value(QStringLiteral("timestamp")).isDouble()) {
+        const double seconds = message.value(QStringLiteral("timestamp")).toDouble();
+        if (std::isfinite(seconds) && std::abs(seconds) < 8640000000000.0)
+            parsed = QDateTime::fromMSecsSinceEpoch(qint64(seconds * 1000)).toUTC();
+    }
+    // The envelope's timestamp is when replay emitted the event. Never silently
+    // replace a present but invalid original packet timestamp with that value.
+    if (!parsed.isValid() && timestamp.isEmpty() && !message.contains(QStringLiteral("timestamp"))) {
+        timestamp = event.value(QStringLiteral("timestamp")).toString();
+        parsed = QDateTime::fromString(timestamp, Qt::ISODateWithMs);
+    }
+    first->setText(parsed.isValid() ? parsed.toLocalTime().toString(QStringLiteral("HH:mm:ss.zzz")) : tr("Time unavailable"));
+    first->setToolTip(parsed.isValid() ? parsed.toString(Qt::ISODateWithMs) : timestamp.left(256));
+    const QString source = message.value(QStringLiteral("source")).toString();
+    const QString destination = message.value(QStringLiteral("destination")).toString();
+    QString direction = message.value(QStringLiteral("direction")).toString();
+    if (direction.isEmpty() && (!source.isEmpty() || !destination.isEmpty()))
+        direction = source + QStringLiteral(" → ") + destination;
+    const QString rawStatus = message.value(QStringLiteral("status")).toString();
+    QString status;
+    QColor color = palette().color(QPalette::Text);
+    if (rawStatus == QStringLiteral("decoded")) {
+        status = tr("Decoded");
+    } else if (rawStatus == QStringLiteral("encrypted")) {
+        status = tr("Encrypted"); color = QColor(QStringLiteral("#d97706"));
+    } else if (rawStatus == QStringLiteral("partial") || rawStatus == QStringLiteral("incomplete")) {
+        status = tr("Incomplete"); color = QColor(QStringLiteral("#d97706"));
+    } else if (rawStatus == QStringLiteral("unsupported")) {
+        status = tr("Unsupported"); color = QColor(QStringLiteral("#d97706"));
+    } else if (rawStatus == QStringLiteral("header_only")) {
+        status = tr("Header only"); color = QColor(QStringLiteral("#d97706"));
+    } else if (rawStatus == QStringLiteral("invalid") || rawStatus == QStringLiteral("error")) {
+        status = tr("Invalid"); color = QColor(QStringLiteral("#dc2626"));
+    } else {
+        status = tr("Unconfirmed");
+    }
+    const QString values[] = {protocol, name, direction, status, message.value(QStringLiteral("summary")).toString()};
+    for (int c = 1; c < 6; ++c) {
+        auto *item = m_plcProtocolTable->item(row, c);
+        item->setText(values[c - 1].left(c == 5 ? 320 : 160));
+        item->setToolTip(values[c - 1].left(2048));
+        item->setForeground(c == 4 ? color : palette().color(QPalette::Text));
+    }
+    m_plcProtocolTable->item(row, 3)->setToolTip(tr("Source: %1\nDestination: %2").arg(source.left(512), destination.left(512)));
+    if (event.value(QStringLiteral("demo")).toBool()) m_plcProtocolDemo = true;
+    m_plcProtocolCount->setText((m_plcProtocolDemo ? tr("SYNTHETIC DEMO — ") : QString()) +
+        tr("%1 protocol messages; showing latest %2. Select a row for fields and reception details.")
+        .arg(m_plcProtocolMessages).arg(m_plcProtocolTable->rowCount()));
+    if (m_plcProtocolTable->currentRow() == row) m_plcProtocolDetails->setPlainText(details);
 }
 
 void MainWindow::updatePlcStatus()
