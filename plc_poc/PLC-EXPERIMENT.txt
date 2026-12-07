@@ -55,8 +55,11 @@ resultaat bruikbaar om later opnieuw te onderzoeken.
 Verbeterde live-instelling voor deze meetopstelling
 CH1, 1x, AC, 2.5 V/div, verticale offset -4.25 V; CH2 uit; interleave aan.
 Negatieve puls onder -5.2 V, korter dan 500 ns, triggerpositie 25 procent.
-512 Ki samples aangevraagd; de werkelijk geleverde lengte en samplerate
-worden uit de metadata gelezen. De eerdere CH2-proef haalde 100 MS/s. Daar leverde
+De live-app en de batchopname vragen standaard 128 Ki samples. Op de ZT703S
+zijn dat bij 200 MS/s 122880 bruikbare punten (614,4 microseconden). Bij
+512 Ki gaf de scope tijdens snelle opnamen herhaaldelijk Capture error.
+De live-app controleert de status tijdens het wachten en herstelt de oude
+instellingen als de fout bij drie opeenvolgende controles aanhoudt. De eerdere CH2-proef haalde 100 MS/s. Daar leverde
 een aanvraag van 262144 samples 258048 samples op.
 Na instellen loopt acquisitie twee seconden om de analoge koppeling te laten
 stabiliseren. Vervolgens wordt Single gebruikt, met overdracht na elke opname.

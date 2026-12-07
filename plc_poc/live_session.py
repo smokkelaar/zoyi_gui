@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import serial
-from capture_session import Scope, SETTINGS, save_frame, write_json, restore_settings, fast_cp_rate
+from capture_session import CP_CAPTURE_DEPTH, Scope, SETTINGS, save_frame, write_json, restore_settings, fast_cp_rate
 
 MAX_WORKER_LINE = 1024 * 1024
 WORKER_TYPES = {'worker_ready', 'decode_start', 'beacon', 'link', 'protocol', 'error', 'worker_diagnostic'}
@@ -190,6 +190,28 @@ class LiveScope:
         self.restored = True
 
 
+class CaptureHealth:
+    # ACQ:PROG? returns active, sequence, words, DataStatus. Firmware retries
+    # transient faults, so give it two more status polls before restoring.
+    FAULTS = {9: 'capture timeout', 10: 'capture overflow', 11: 'capture hardware error'}
+
+    def __init__(self):
+        self.consecutive_faults = 0
+
+    def observe(self, progress):
+        fields = progress.split(',')
+        if len(fields) != 4:
+            raise ValueError(f'Invalid ACQ:PROG? response: {progress}')
+        fault = self.FAULTS.get(int(fields[3]))
+        if not fault:
+            self.consecutive_faults = 0
+            return None
+        self.consecutive_faults += 1
+        if self.consecutive_faults >= 3:
+            raise RuntimeError(f'Repeated scope {fault}; stopping live capture and restoring settings')
+        return f'Scope {fault}; checking recovery'
+
+
 def listen_stop(stop):
     for line in sys.stdin:
         if line.strip().upper() == 'STOP':
@@ -204,7 +226,7 @@ def main():
     ap.add_argument('--channel',type=int,choices=(1,),default=1)
     ap.add_argument('--output',type=Path,required=True)
     ap.add_argument('--decoder-dir',type=Path,required=True)
-    ap.add_argument('--depth',type=int,choices=(65536,131072,262144,524288),default=524288)
+    ap.add_argument('--depth',type=int,choices=(65536,131072,262144,524288),default=CP_CAPTURE_DEPTH)
     ap.add_argument('--scale',type=float,choices=(1,2,2.5,5,10),default=2.5)
     ap.add_argument('--offset',type=float,default=-4.25)
     ap.add_argument('--coupling',choices=('AC','DC'),default='AC')
@@ -239,6 +261,7 @@ def main():
         while not stop.is_set() and (not a.seconds or time.monotonic()-began<a.seconds):
             before=scope.line('ACQ:FRAM?');armed=time.monotonic()
             scope.checked('SING')
+            health = CaptureHealth()
             last_status=0
             while not stop.is_set():
                 decoder.poll()
@@ -246,7 +269,10 @@ def main():
                 state=scope.line('TRIG:STAT?')
                 if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
                 if time.monotonic()-last_status>=1:
-                    event('status',message=f'CH1 {device.sample_rate/1e6:g} MS/s - waiting for negative pulse',captured=count,queued=decoder.pending,
+                    progress = scope.line('ACQ:PROG?')
+                    fault = health.observe(progress)
+                    message = fault or f'CH1 {device.sample_rate/1e6:g} MS/s - waiting for negative pulse'
+                    event('status',message=message,capture_progress=progress,captured=count,queued=decoder.pending,
                           deferred=decoder.deferred,valid_beacons=decoder.valid,protocol_messages=decoder.messages)
                     last_status=time.monotonic()
                 stop.wait(.02)

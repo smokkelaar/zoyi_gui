@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from capture_session import CP_CAPTURE_DEPTH
+
 
 def main():
     root = Path(__file__).resolve().parent
@@ -13,7 +15,7 @@ def main():
     ap.add_argument('--port', default='COM3')
     ap.add_argument('--channel', type=int, choices=[1], default=1)
     ap.add_argument('--captures', type=int, default=20)
-    ap.add_argument('--depth', type=int, choices=[65536, 131072, 262144], default=262144)
+    ap.add_argument('--depth', type=int, choices=[65536, 131072, 262144], default=CP_CAPTURE_DEPTH)
     ap.add_argument('--existing', type=Path, help='Analyze a saved session without contacting the scope')
     ap.add_argument('--decoder-dir', type=Path, default=root/'hpgp-emis-rx')
     ap.add_argument('--output-root', type=Path, default=root.parent/'sessions')

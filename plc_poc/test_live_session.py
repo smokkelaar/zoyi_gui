@@ -63,6 +63,20 @@ class FakeScope:
             raise TimeoutError('simulated lost acknowledgement after applying setting')
 
 
+class CaptureHealthTests(unittest.TestCase):
+    def test_compact_depth_and_real_progress_replies(self):
+        self.assertEqual(131072, live.CP_CAPTURE_DEPTH)
+        health = live.CaptureHealth()
+        self.assertIn('hardware error', health.observe('0,2354,0,11'))
+        self.assertIsNone(health.observe('1,2355,4096,0'))
+        for code in (9, 10):
+            self.assertIn('checking recovery', health.observe(f'0,2356,0,{code}'))
+        with self.assertRaisesRegex(RuntimeError, 'restoring settings'):
+            health.observe('0,2357,0,11')
+        with self.assertRaises(ValueError):
+            health.observe('NAN')
+
+
 class LiveScopeTests(unittest.TestCase):
     def make_device(self, directory, scope):
         args = SimpleNamespace(output=Path(directory), channel=1, coupling='AC',

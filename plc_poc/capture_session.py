@@ -15,6 +15,8 @@ import numpy as np
 import serial
 
 MAX_BLOCK = 2_000_000
+# Largest single-bank CH1 interleaved record on ZT703S (no split-history DMA).
+CP_CAPTURE_DEPTH = 131072
 
 
 def utc_now():
