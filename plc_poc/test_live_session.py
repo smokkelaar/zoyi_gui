@@ -6,7 +6,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import live_session as live
 
@@ -64,6 +64,23 @@ class FakeScope:
 
 
 class CaptureHealthTests(unittest.TestCase):
+    def test_missing_trigger_reply_resynchronizes_after_late_reply(self):
+        scope, event = Mock(), Mock()
+        scope.line.side_effect = [TimeoutError(), 'STOP']
+        scope.port.read_until.side_effect = [b'WAIT\n', b'OpenOSC,ZT703S,TEST,PLC-CAP1\n']
+        self.assertEqual('STOP', live.poll_trigger(scope, event))
+        scope.send.assert_called_once_with('*IDN?')
+        self.assertEqual(2, scope.port.read_until.call_count)
+        event.assert_called_once()
+
+    def test_missing_scope_fails_after_bounded_wait(self):
+        scope = Mock()
+        scope.line.side_effect = TimeoutError()
+        scope.port.read_until.return_value = b''
+        with self.assertRaisesRegex(TimeoutError, 'recovering USB'):
+            live.poll_trigger(scope, Mock())
+        self.assertEqual(3, scope.port.read_until.call_count)
+
     def test_compact_depth_and_real_progress_replies(self):
         self.assertEqual(131072, live.CP_CAPTURE_DEPTH)
         health = live.CaptureHealth()

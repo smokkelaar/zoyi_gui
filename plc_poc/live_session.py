@@ -212,6 +212,21 @@ class CaptureHealth:
         return f'Scope {fault}; checking recovery'
 
 
+def poll_trigger(scope, event):
+    try:
+        return scope.line('TRIG:STAT?')
+    except TimeoutError:
+        event('status', message='Waiting for USB; synchronizing with scope')
+    # A late trigger reply can precede the identity. Drain through this
+    # distinct response before requesting another status on the same stream.
+    scope.send('*IDN?')
+    for _ in range(3):
+        reply = scope.port.read_until(b'\n', 8192)
+        if reply.endswith(b'\n') and b'OpenOSC,' in reply:
+            return scope.line('TRIG:STAT?')
+    raise TimeoutError('Scope did not respond while recovering USB trigger status')
+
+
 def listen_stop(stop):
     for line in sys.stdin:
         if line.strip().upper() == 'STOP':
@@ -266,7 +281,7 @@ def main():
             while not stop.is_set():
                 decoder.poll()
                 if a.seconds and time.monotonic()-began>=a.seconds: stop.set();break
-                state=scope.line('TRIG:STAT?')
+                state=poll_trigger(scope, event)
                 if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
                 if time.monotonic()-last_status>=1:
                     progress = scope.line('ACQ:PROG?')
