@@ -397,8 +397,9 @@ def main():
             failed = True
             stop.set()
     pending = None
+    last_capture_status = 0.0
     def record(payload, evidence):
-        nonlocal count
+        nonlocal count, last_capture_status
         trigger = {key: evidence[key] for key in ('trigger_plateau', 'trigger_level_v',
                                                   'trigger_slope', 'trigger_position_percent')}
         metadata=save_frame(a.output,count+1,payload,evidence,a.channel)
@@ -410,6 +411,13 @@ def main():
               sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
               buffered=evidence['buffered'], overlap_armed=evidence['overlap_armed'], transfer_s=evidence['transfer_s'],
               queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred,**trigger)
+        # A continuously triggered stream can skip the waiting-status branch entirely.
+        now = time.monotonic()
+        if now - last_capture_status >= 1:
+            mode = 'buffered USB' if evidence['buffered'] else 'sequential USB'
+            event('status', message=f"CH1 {metadata['sample_rate_hz']/1e6:g} MS/s - {mode}",
+                  captured=count, queued=decoder.pending, deferred=decoder.deferred)
+            last_capture_status = now
     def drain(overlap):
         nonlocal pending
         if pending is None:
