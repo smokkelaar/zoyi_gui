@@ -316,17 +316,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         plcBody);
     plcHelp->setWordWrap(true);
     plcLayout->addWidget(plcHelp);
-    auto *plcChannelRow = new QHBoxLayout;
-    plcChannelRow->addWidget(new QLabel(tr("Physical input:"), plcBody));
-    m_plcChannel = new QComboBox(plcBody);
-    m_plcChannel->addItem(QStringLiteral("CH1"), 0);
-    m_plcChannel->addItem(QStringLiteral("CH2"), 1);
-    m_plcChannel->setCurrentIndex(qBound(0, QSettings().value(QStringLiteral("plc/channel"), 1).toInt(), 1));
-    plcChannelRow->addWidget(m_plcChannel);
-    plcLayout->addLayout(plcChannelRow);
-    connect(m_plcChannel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
-        QSettings().setValue(QStringLiteral("plc/channel"), index);
-    });
+    plcLayout->addWidget(new QLabel(tr("Connect CP to CH1 (direct BNC, 1x)."), plcBody));
     auto *plcLiveButtons = new QHBoxLayout;
     m_plcLiveStart = new QPushButton(tr("Start live PLC / HLC"), plcBody);
     m_plcLiveStop = new QPushButton(tr("Stop and restore"), plcBody);
@@ -1784,10 +1774,10 @@ void MainWindow::showPlcPanel()
     });
 }
 
-QStringList MainWindow::plcLiveArguments(const QString &appDir, const QString &port, int channel, const QString &output)
+QStringList MainWindow::plcLiveArguments(const QString &appDir, const QString &port, const QString &output)
 {
     return {QStringLiteral("-u"), QDir(appDir).filePath(QStringLiteral("plc_poc/live_session.py")),
-            QStringLiteral("--port"), port, QStringLiteral("--channel"), QString::number(channel + 1),
+            QStringLiteral("--port"), port, QStringLiteral("--channel"), QStringLiteral("1"),
             QStringLiteral("--output"), output, QStringLiteral("--decoder-dir"),
             QDir(appDir).filePath(QStringLiteral("plc_poc/hpgp-emis-rx"))};
 }
@@ -1915,7 +1905,7 @@ void MainWindow::startPlcLive()
     m_plcLiveOutput = QDir(plcCaptureDirectory()).filePath(QStringLiteral("live_%1_%2")
         .arg(QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz")),
              QUuid::createUuid().toString(QUuid::Id128).left(8)));
-    beginPlcLive(QStringLiteral("python"), plcLiveArguments(appDir, m_port, m_plcChannel->currentData().toInt(), m_plcLiveOutput), m_port);
+    beginPlcLive(QStringLiteral("python"), plcLiveArguments(appDir, m_port, m_plcLiveOutput), m_port);
 }
 
 void MainWindow::beginPlcLive(const QString &program, const QStringList &arguments, const QString &port)
@@ -1970,7 +1960,6 @@ void MainWindow::updatePlcLiveControls()
     m_plcDemo->setEnabled(!busy);
     m_plcLiveStop->setEnabled((active && !m_plcLiveStopping) || (m_plcReplayActive && !m_plcReplayStopping));
     m_plcLiveStop->setText(m_plcReplayActive ? tr("Stop reading") : tr("Stop and restore"));
-    m_plcChannel->setEnabled(!busy);
     m_plcNext->setEnabled(!busy);
     m_plcContinuous->setEnabled(!busy);
     m_plcHighpass->setEnabled(!busy);
@@ -2306,7 +2295,7 @@ void MainWindow::handlePlcRecord(const WaveFrame &rec)
 {
     if (m_plcLiveActive || m_netActive || !m_plcNext || (!m_plcNext->isChecked() && !m_plcContinuous->isChecked()) || rec.running || !rec.full)
         return;
-    const int channel = m_plcChannel->currentData().toInt();
+    constexpr int channel = 0;
     if (rec.seq < 0 || rec.seq == m_plcLastSequence[channel]) return;
     const ChannelFrame &ch = rec.ch[channel];
     if (!ch.valid || ch.v.isEmpty() || ch.isPeak() || ch.stride != 1 || ch.xinc <= 0.0 ||

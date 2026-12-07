@@ -153,7 +153,6 @@ private:
     void showDeviceInfo();
     class QDialog *m_info = nullptr;
     class QDockWidget *m_plcDock = nullptr;
-    QComboBox *m_plcChannel = nullptr;
     class QCheckBox *m_plcHighpass = nullptr;
     class QCheckBox *m_plcBeacon = nullptr;
     class QCheckBox *m_plcNext = nullptr;
@@ -181,7 +180,7 @@ private:
     void stopPlcReplay();
     void finishPlcReplay(bool completed);
     void updatePlcLiveControls();
-    static QStringList plcLiveArguments(const QString &appDir, const QString &port, int channel, const QString &output);
+    static QStringList plcLiveArguments(const QString &appDir, const QString &port, const QString &output);
     static QStringList plcReplayArguments(const QString &appDir, const QString &input, const QString &output);
     QPushButton *m_plcLiveStart = nullptr;
     QPushButton *m_plcLiveStop = nullptr;

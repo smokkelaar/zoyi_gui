@@ -154,6 +154,16 @@ SETTINGS = ['TIM:SCAL', 'TRIG:POS', 'TRIG:SWE', 'TRIG:MODE', 'TRIG:EDGE:SOUR',
             'CHAN1:OFFS', 'CHAN2:DISP', 'CHAN2:COUP', 'CHAN2:PROB', 'CHAN2:SCAL', 'CHAN2:OFFS']
 
 
+def fast_cp_rate(scope):
+    active = scope.line('ACQ:INT:STAT?')
+    if active != '1,0':
+        raise ValueError(f'CH1 interleaving unavailable (scope status {active})')
+    rate = float(scope.line('ACQ:SRAT?'))
+    if not math.isfinite(rate) or rate < 180_000_000:
+        raise ValueError(f'Fast CH1 acquisition unavailable ({rate / 1e6:g} MS/s)')
+    return rate
+
+
 def restore_settings(scope, original, initial_state):
     """Restore dependent settings in physical order, including implicit changes.
 
@@ -165,6 +175,8 @@ def restore_settings(scope, original, initial_state):
         value = original.get(key)
         if value is not None and value != 'NAN':
             scope.checked(f'{key} {value}')
+    if original.get('ACQ:INT') in ('0', '1', 'AUTO'):
+        scope.checked('ACQ:INT 0')
     # Never transiently disable the last input, even when switching CH1/CH2.
     for enabled in (True, False):
         for key in ('CHAN1:DISP', 'CHAN2:DISP'):
@@ -197,6 +209,8 @@ def main():
     ap.add_argument('--depth', type=int, choices=[65536, 131072, 262144, 524288])
     ap.add_argument('--timebase', type=float, help='Seconds/div; actual sample rate is read back')
     args = ap.parse_args()
+    if args.preset and args.channel != 1:
+        ap.error("Connect CP to CH1 for interleaved capture")
     if args.captures < 1 or not math.isfinite(args.trigger_timeout) or args.trigger_timeout <= 0:
         ap.error('captures and timeout must be positive')
     if args.timebase is not None and (not math.isfinite(args.timebase) or not 1e-8 <= args.timebase <= 20):
@@ -236,7 +250,7 @@ def main():
                            (f'CHAN{args.channel}:OFFS', -4.25), ('TRIG:EDGE:SOUR', f'CHAN{args.channel}'),
                            ('TRIG:MODE', 'PULS'), ('TRIG:EDGE:SLOP', 'NEG'), ('TRIG:WHEN', 'LESS'),
                            ('TRIG:TIME:UPP', '500ns'), ('TRIG:EDGE:LEV', args.trigger_level),
-                           ('TRIG:EDGE:NREJ', 0)]
+                           ('TRIG:EDGE:NREJ', 0), ('ACQ:INT', 1)]
             changes += [('ACQ:MDEP', args.depth), ('TIM:SCAL', args.timebase)]
             for key, value in changes:
                 if value is not None:
@@ -249,6 +263,7 @@ def main():
                 scope.checked(command)
             if args.preset:
                 scope.checked('RUN')  # Analogue settings apply when acquisition starts.
+                report['fast_ch1_rate_hz'] = fast_cp_rate(scope)
                 time.sleep(2)  # Let AC coupling/gain settle before keeping records.
                 scope.checked('STOP')
             report['applied_settings'] = scope.line('ACQ:SETT?')

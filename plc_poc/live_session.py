@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import serial
-from capture_session import Scope, SETTINGS, save_frame, write_json, restore_settings
+from capture_session import Scope, SETTINGS, save_frame, write_json, restore_settings, fast_cp_rate
 
 MAX_WORKER_LINE = 1024 * 1024
 WORKER_TYPES = {'worker_ready', 'decode_start', 'beacon', 'link', 'protocol', 'error', 'worker_diagnostic'}
@@ -174,14 +174,15 @@ class LiveScope:
                    (f'CHAN{a.channel}:SCAL',a.scale),(f'CHAN{a.channel}:OFFS',a.offset),
                    ('TRIG:EDGE:SOUR',f'CHAN{a.channel}'),('TRIG:MODE','PULS'),('TRIG:EDGE:SLOP','NEG'),
                    ('TRIG:WHEN','LESS'),('TRIG:TIME:UPP','500ns'),('TRIG:EDGE:LEV',a.trigger_level),
-                   ('TRIG:EDGE:NREJ',0),('TRIG:POS',25),('ACQ:MDEP',a.depth),('TIM:SCAL','1e-6')]
+                   ('TRIG:EDGE:NREJ',0),('TRIG:POS',25),('ACQ:MDEP',a.depth),('TIM:SCAL','1e-6'),('ACQ:INT',1)]
         for key,value in changes:
             if self.original[key]=='NAN': raise ValueError('Cannot preserve '+key)
             self.modified.append(key)
             s.checked(f'{key} {value}')
+        s.checked('RUN')
+        self.sample_rate = fast_cp_rate(s)
         for command in ('WAV:MODE RAW','WAV:FORM BYTE','WAV:POIN 0','WAV:POIN:MODE STR','WAV:STAR 1'):
             s.checked(command)
-        s.checked('RUN')
         return identity
     def restore(self):
         if not self.original: return
@@ -200,7 +201,7 @@ def listen_stop(stop):
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--port',required=True)
-    ap.add_argument('--channel',type=int,choices=(1,2),default=2)
+    ap.add_argument('--channel',type=int,choices=(1,),default=1)
     ap.add_argument('--output',type=Path,required=True)
     ap.add_argument('--decoder-dir',type=Path,required=True)
     ap.add_argument('--depth',type=int,choices=(65536,131072,262144,524288),default=524288)
@@ -230,7 +231,7 @@ def main():
         port=serial.Serial(a.port,115200,timeout=3,write_timeout=3)
         scope=Scope(port);device=LiveScope(scope,a)
         identity=device.prepare()
-        event('status',message='Settling analogue input',identity=identity)
+        event('status',message=f'CH1 {device.sample_rate/1e6:g} MS/s - settling analogue input',identity=identity)
         stop.wait(2)
         scope.checked('STOP')
         write_json(a.output/'applied-settings.json',dict(settings=scope.line('ACQ:SETT?'), status=scope.line('ACQ:STAT?')))
@@ -245,7 +246,7 @@ def main():
                 state=scope.line('TRIG:STAT?')
                 if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
                 if time.monotonic()-last_status>=1:
-                    event('status',message='Waiting for negative pulse',captured=count,queued=decoder.pending,
+                    event('status',message=f'CH1 {device.sample_rate/1e6:g} MS/s - waiting for negative pulse',captured=count,queued=decoder.pending,
                           deferred=decoder.deferred,valid_beacons=decoder.valid,protocol_messages=decoder.messages)
                     last_status=time.monotonic()
                 stop.wait(.02)

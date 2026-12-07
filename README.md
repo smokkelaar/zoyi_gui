@@ -12,8 +12,9 @@ measurements require a suitable isolated interface; never connect a direct BNC
 cable to mains. Hardware endurance and adapter response remain unvalidated.
 
 This fork adds experimental live PLC recording and Beacon decoding. Connect
-the scope, open **More > PLC / HPGP decoder (experimental)**, choose the physical
-input (CH2 for the tested setup), and press **Start live Beacons**. The app
+CP to CH1, open **More > PLC / SLAC / ISO 15118 (experimental)** and press
+**Start live PLC / HLC**. The receiver enables CH1 interleaving and checks the
+active rate before recording. The ZT703S USB profile delivered 200 MS/s. The app
 temporarily hands its USB connection to the capture backend. **Stop and restore**
 restores the scope settings before reconnecting the waveform view. See
 [the tested capture workflow](plc_poc/PLC-EXPERIMENT.txt) and

@@ -66,10 +66,8 @@ int main(int argc, char **argv) {
     check(window.m_plcDock->geometry() == readableGeometry, "reopening a readable PLC panel preserves its geometry");
     window.m_plcDock->hide();
     window.hide();
-    check(window.m_plcChannel->currentData().toInt() == 1, "CH2 default for the PLC setup");
     check(window.m_plcHighpass->isChecked(), "CP suppression enabled by default");
     check(window.m_plcBeacon->isChecked(), "full Beacon decoding enabled by default");
-    window.m_plcChannel->setCurrentIndex(0);
     window.m_plcContinuous->setChecked(true);
     window.m_plcCapturePath = "test-busy"; // Queue must fill without discarding disk captures.
     WaveFrame rec;
@@ -98,14 +96,19 @@ int main(int argc, char **argv) {
     check(!data.value("received_utc").toString().isEmpty(), "UTC receipt time retained");
     window.handlePlcRecord(rec);
     check(window.m_plcSaved == 1, "same sequence not saved twice");
-    window.m_plcChannel->setCurrentIndex(1);
+    ++rec.seq;
+    rec.ch[0].valid = false;
+    window.handlePlcRecord(rec);
+    check(window.m_plcSaved == 1, "CH2-only frame is skipped");
+    rec.ch[0].valid = true;
+    rec.ch[0].xinc = 1.0 / 200000000.0;
     window.m_plcHighpass->setChecked(false);
     window.m_plcBeacon->setChecked(false);
     window.handlePlcRecord(rec);
-    check(window.m_plcSaved == 2, "same sequence can be captured independently from CH2");
+    check(window.m_plcSaved == 2, "new CH1 sequence can be captured");
     const auto second = window.m_plcPending.at(1);
-    check(second.channel == 1 && second.sampleRate == 100000000.0, "queued decoder receives CH2 sample rate and input");
-    check(second.path.contains("_ch2_"), "CH2 filename identifies physical input");
+    check(second.channel == 0 && second.sampleRate == 200000000.0, "queued decoder receives CH1 sample rate and input");
+    check(second.path.contains("_ch1_"), "CH1 filename identifies physical input");
     const auto firstArgs = window.plcDecodeArguments(window.m_plcPending.first(), "test-app");
     const auto secondArgs = window.plcDecodeArguments(second, "test-app");
     check(firstArgs.first().endsWith("plc_poc/decode_beacon.py"), "first queued capture retains full Beacon script");
@@ -113,24 +116,23 @@ int main(int argc, char **argv) {
     check(data.value("decoder_script").toString() == "decode_beacon.py", "metadata records selected Beacon decoder");
     check(firstArgs.value(firstArgs.indexOf("--highpass-hz") + 1) == "1800000", "queued first capture keeps enabled filter after toggle");
     check(secondArgs.value(secondArgs.indexOf("--highpass-hz") + 1) == "0", "external coupling path disables high-pass explicitly");
-    check(secondArgs.value(secondArgs.indexOf("--channel") + 1) == "2", "decoder args contain actual physical input");
-    QFile raw2(second.path); check(raw2.open(QIODevice::ReadOnly), "CH2 raw capture opens");
+    check(secondArgs.value(secondArgs.indexOf("--channel") + 1) == "1", "decoder args contain actual physical input");
+    QFile raw2(second.path); check(raw2.open(QIODevice::ReadOnly), "CH1 raw capture opens");
     QDataStream input2(&raw2); input2.setByteOrder(QDataStream::LittleEndian); input2.setFloatingPointPrecision(QDataStream::SinglePrecision);
-    for (float expected : rec.ch[1].v) { float value; input2 >> value; check(value == expected, "CH2 samples selected rather than CH1"); }
+    for (float expected : rec.ch[0].v) { float value; input2 >> value; check(value == expected, "CH1 sample fidelity"); }
     raw2.close();
-    QFile meta2(second.path + ".json"); check(meta2.open(QIODevice::ReadOnly), "CH2 metadata present");
+    QFile meta2(second.path + ".json"); check(meta2.open(QIODevice::ReadOnly), "CH1 metadata present");
     const QJsonObject data2 = QJsonDocument::fromJson(meta2.readAll()).object(); meta2.close();
-    check(data2.value("channel").toInt() == 2 && data2.value("sample_rate_hz").toDouble() == 100000000.0, "CH2 metadata and rate retained");
+    check(data2.value("channel").toInt() == 1 && data2.value("sample_rate_hz").toDouble() == 200000000.0, "CH1 metadata and rate retained");
     check(data2.value("decoder_script").toString() == "decode_capture.py", "metadata records header-only decoder");
-    check(data2.value("decoder_highpass_hz").toInt(-1) == 0, "disabled filter recorded in CH2 metadata");
+    check(data2.value("decoder_highpass_hz").toInt(-1) == 0, "disabled filter recorded in CH1 metadata");
     window.handlePlcRecord(rec);
-    window.m_plcChannel->setCurrentIndex(0); window.handlePlcRecord(rec);
-    check(window.m_plcSaved == 2, "duplicate suppression is per input after switching channels");
-    window.m_plcChannel->setCurrentIndex(1);
+    window.handlePlcRecord(rec);
+    check(window.m_plcSaved == 2, "duplicate suppression is per sequence");
     ++rec.seq; rec.running = true; window.handlePlcRecord(rec); rec.running = false;
     check(window.m_plcSaved == 2, "running frame rejected");
-    rec.ch[1].stride = 2; window.handlePlcRecord(rec); rec.ch[1].stride = 1;
-    check(window.m_plcSaved == 2, "decimated CH2 frame rejected");
+    rec.ch[0].stride = 2; window.handlePlcRecord(rec); rec.ch[0].stride = 1;
+    check(window.m_plcSaved == 2, "decimated CH1 frame rejected");
     for (unsigned i = 0; i < 7; ++i) { ++rec.seq; window.handlePlcRecord(rec); }
     check(window.m_plcSaved == 9, "all captures saved despite full queue");
     check(window.m_plcPending.size() == 8 && window.m_plcDeferred == 1, "decode queue bounded at eight");
@@ -144,9 +146,9 @@ int main(int argc, char **argv) {
     beaconResult["payload_crc_ok"] = true; beaconResult["header_crc_ok"] = false;
     check(!window.plcOutcomeText(beaconResult).contains("BEACON VERIFIED"), "failed header CRC cannot claim Beacon success");
     window.m_plcCapturePath.clear(); window.m_plcPending.clear();
-    const auto liveArgs = window.plcLiveArguments("test-app", "COM_TEST", 1, "test-output");
+    const auto liveArgs = window.plcLiveArguments("test-app", "COM_TEST", "test-output");
     check(liveArgs.value(liveArgs.indexOf("--port") + 1) == "COM_TEST", "live backend uses explicit current port");
-    check(liveArgs.value(liveArgs.indexOf("--channel") + 1) == "2", "live backend gets physical channel");
+    check(liveArgs.value(liveArgs.indexOf("--channel") + 1) == "1", "live backend gets physical channel");
     QJsonObject liveCapture{{"type", "capture"}, {"path", "capture.f32"}, {"sequence", 42}, {"captured", 1},
                             {"received_utc", "2026-12-05T12:34:56.789+00:00"}, {"queued", true}};
     const QByteArray captureLine = QJsonDocument(liveCapture).toJson(QJsonDocument::Compact) + '\n';

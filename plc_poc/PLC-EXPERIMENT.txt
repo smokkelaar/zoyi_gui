@@ -3,8 +3,7 @@ ZOYI PLC / HLC PROEF - 5 december 2026
 Live in de Windows-app
 1. Laat USB en de bestaande CP-meetaansluiting aangesloten. Start zoyi_gui.exe
    en verbind de scope via Connect. Gebruik het 200 MHz-profiel voor USB-data.
-2. Open More > PLC / HPGP decoder (experimental). Kies Physical input CH2 voor
-   de gebruikte opstelling; CH1 kan ook worden geselecteerd.
+2. Open More > PLC / SLAC / ISO 15118 (experimental). Sluit de CP-meetkabel aan op CH1.
 3. Klik Start live PLC / HLC. De app pauzeert de normale golfvormweergave en
    sluit eerst zijn eigen USB-verbinding. Daarna krijgt de live-ontvanger
    dezelfde geselecteerde COM-poort. Automatisch opnieuw verbinden is tijdens
@@ -54,10 +53,10 @@ die decode is voltooid. Ruwe bestanden en de metadata zijn ook zonder dat
 resultaat bruikbaar om later opnieuw te onderzoeken.
 
 Verbeterde live-instelling voor deze meetopstelling
-CH2, 1x, AC, 2.5 V/div, verticale offset -4.25 V; CH1 uit; interleave uit.
+CH1, 1x, AC, 2.5 V/div, verticale offset -4.25 V; CH2 uit; interleave aan.
 Negatieve puls onder -5.2 V, korter dan 500 ns, triggerpositie 25 procent.
 512 Ki samples aangevraagd; de werkelijk geleverde lengte en samplerate
-worden uit de metadata gelezen. Eerder werd hier 100 MS/s gemeten en leverde
+worden uit de metadata gelezen. De eerdere CH2-proef haalde 100 MS/s. Daar leverde
 een aanvraag van 262144 samples 258048 samples op.
 Na instellen loopt acquisitie twee seconden om de analoge koppeling te laten
 stabiliseren. Vervolgens wordt Single gebruikt, met overdracht na elke opname.
@@ -74,7 +73,7 @@ ontvangst van alle berichten. Vier berichten per seconde was een indicatie,
 geen gemeten zendtotaal en geen vaste timer voor deze ontvanger.
 
 Live vanaf de opdrachtregel, met de GUI gesloten
-python plc_poc/live_session.py --port COM3 --channel 2 --output sessions/live-test-new --decoder-dir plc_poc/hpgp-emis-rx --scale 2.5 --offset -4.25
+python plc_poc/live_session.py --port COM3 --channel 1 --output sessions/live-test-new --decoder-dir plc_poc/hpgp-emis-rx --scale 2.5 --offset -4.25
 Kies een nog niet bestaande uitvoermap. Typ STOP gevolgd door Enter voor
 stoppen en herstellen. --seconds 30 maakt een begrensde proef; het herstellen
 kan daarna nog tijd nodig hebben. De uitvoer is JSONL voor de Windows-app.
@@ -90,10 +89,10 @@ De handmatige wachtrij bevat maximaal acht wachtende decodes. Ook daar blijven
 opnamen bij een volle wachtrij bewaard, onder Documents/Zoyi PLC PoC captures.
 
 START-PLC-OPNAME.cmd blijft de eerdere aparte batchmethode: sluit zoyi_gui,
-laat USB aangesloten en start de launcher voor 20 opnamen via COM3 op CH2.
+laat USB aangesloten en start de launcher voor 20 opnamen via COM3 op CH1.
 Die launcher gebruikt ook het verbeterde 2.5 V/div-recept met offset -4.25 V.
 Andere poort of kortere buffer, vanuit de applicatiemap:
-python plc_poc/run_session.py --port COM3 --channel 2 --captures 20 --depth 65536
+python plc_poc/run_session.py --port COM3 --channel 1 --captures 20 --depth 65536
 Korter opnemen geeft snellere overdracht, maar kan een pakket afsnijden.
 
 Firmware en installatie

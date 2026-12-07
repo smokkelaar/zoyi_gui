@@ -32,6 +32,8 @@ class FakeScope:
         if command == '*IDN?': return 'OpenOSC,ZT703S,TEST,PLC-CAP1'
         if command == 'SYST:CAP?': return 'CAPTURE'
         if command == 'TRIG:STAT?': return self.state
+        if command == 'ACQ:INT:STAT?': return self.settings['ACQ:INT'] + ',0'
+        if command == 'ACQ:SRAT?': return '2e8'
         return self.settings[command[:-1]]
 
     def checked(self, command):
@@ -63,7 +65,7 @@ class FakeScope:
 
 class LiveScopeTests(unittest.TestCase):
     def make_device(self, directory, scope):
-        args = SimpleNamespace(output=Path(directory), channel=2, coupling='AC',
+        args = SimpleNamespace(output=Path(directory), channel=1, coupling='AC',
                                scale=2.5, offset=-4.25, trigger_level=-5.2, depth=262144)
         return live.LiveScope(scope, args)
 
@@ -72,6 +74,8 @@ class LiveScopeTests(unittest.TestCase):
             scope = FakeScope()
             device = self.make_device(directory, scope)
             device.prepare()
+            self.assertEqual(200_000_000, device.sample_rate)
+            self.assertEqual("1", scope.settings["ACQ:INT"])
             before_restore = len(scope.commands)
             device.restore()
             for key, value in scope.original.items():
@@ -87,13 +91,27 @@ class LiveScopeTests(unittest.TestCase):
             saved = json.loads((Path(directory)/'original-settings.json').read_text())
             self.assertEqual(scope.original, saved['settings'])
 
+    def test_failure_to_reach_fast_rate_restores_original_ch2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope = FakeScope()
+            scope.settings.update({'ACQ:INT': '0', 'CHAN1:DISP': '0', 'CHAN2:DISP': '1',
+                                   'TRIG:EDGE:SOUR': 'CHAN2', 'TRIG:EDGE:LEV': '0'})
+            original = scope.settings.copy()
+            read = scope.line
+            device = self.make_device(directory, scope)
+            with patch.object(scope, 'line', side_effect=lambda q: '1e8' if q == 'ACQ:SRAT?' else read(q)):
+                with self.assertRaisesRegex(ValueError, '100 MS/s'):
+                    device.prepare()
+                device.restore()
+            self.assertEqual(original, scope.settings)
+
     def test_partial_prepare_restores_setting_even_after_lost_ack(self):
         with tempfile.TemporaryDirectory() as directory:
-            scope = FakeScope(state='STOP', fail_command='CHAN2:OFFS -4.25')
+            scope = FakeScope(state='STOP', fail_command='CHAN1:OFFS -4.25')
             device = self.make_device(directory, scope)
             with self.assertRaises(TimeoutError): device.prepare()
-            self.assertEqual('-4.25', scope.settings['CHAN2:OFFS'])
-            self.assertEqual('CHAN2', scope.settings['TRIG:EDGE:SOUR'])
+            self.assertEqual('-4.25', scope.settings['CHAN1:OFFS'])
+            self.assertEqual('CHAN1', scope.settings['TRIG:EDGE:SOUR'])
             self.assertNotIn('TRIG:EDGE:SOUR', device.modified)
             self.assertNotIn('TRIG:EDGE:LEV', device.modified)
             # Changing the active channel/frontend can adjust its trigger implicitly,

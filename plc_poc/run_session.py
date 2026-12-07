@@ -11,7 +11,7 @@ def main():
     root = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--port', default='COM3')
-    ap.add_argument('--channel', type=int, choices=[1, 2], default=2)
+    ap.add_argument('--channel', type=int, choices=[1], default=1)
     ap.add_argument('--captures', type=int, default=20)
     ap.add_argument('--depth', type=int, choices=[65536, 131072, 262144], default=262144)
     ap.add_argument('--existing', type=Path, help='Analyze a saved session without contacting the scope')
