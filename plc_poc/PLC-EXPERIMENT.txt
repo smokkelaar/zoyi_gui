@@ -54,7 +54,15 @@ resultaat bruikbaar om later opnieuw te onderzoeken.
 
 Verbeterde live-instelling voor deze meetopstelling
 CH1, 1x, AC, 2.5 V/div, verticale offset -4.25 V; CH2 uit; interleave aan.
-Negatieve puls onder -5.2 V, korter dan 500 ns, triggerpositie 25 procent.
+De Windows-app meet het lage CP-plateau bij de start uit drie korte
+referentieopnamen. Deze tellen niet mee als ontvangen pakketten. Voor pulsen
+korter dan 500 ns probeert de app eerst een trigger 1 V boven het gemeten
+plateau met 20% voortrigger. Zonder bevestigd frame probeert hij ook andere
+drempels en voortriggerposities. Zo past zowel de preamble als het laatste
+symbool vaker in de opname. Een geldige header alleen houdt de zoekactie
+naar volledige beacons niet tegen. De gemeten niveaus, ingestelde drempel
+en voortrigger staan in events.jsonl. Met --trigger-level kan de gebruiker
+zelf een vaste drempel kiezen (38% voortrigger).
 De live-app en de batchopname vragen standaard 128 Ki samples. Op de ZT703S
 zijn dat bij 200 MS/s 122880 bruikbare punten (614,4 microseconden). Bij
 512 Ki gaf de scope tijdens snelle opnamen herhaaldelijk Capture error.

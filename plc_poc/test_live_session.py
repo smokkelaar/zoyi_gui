@@ -64,6 +64,34 @@ class FakeScope:
 
 
 class CaptureHealthTests(unittest.TestCase):
+    def test_waveform_tail_drains_before_identity_query(self):
+        port = Mock(in_waiting=36)
+        port.reset_input_buffer.side_effect = lambda: setattr(port, 'in_waiting', 0)
+        with patch.object(live.time, 'monotonic', side_effect=[0, .01, .02, .03, .04, .05, .18]), \
+             patch.object(live.time, 'sleep'):
+            live.drain_previous_reader(port)
+        port.reset_input_buffer.assert_called_once_with()
+
+    def test_low_plateau_is_independent_of_pwm_duty_and_lane_offset(self):
+        for duty in (.05, .266, .75):
+            low = [100, 108] * 32
+            high = [200, 208] * 32
+            raw = bytes(low * (100 - int(duty * 100)) + high * int(duty * 100))
+            channel = dict(raw=raw, yorg=0, yref=128, yinc=.1)
+            self.assertAlmostEqual(-2.4, live.low_plateau(channel))
+
+    def test_calibration_uses_fresh_frames_and_skips_high_only_window(self):
+        scope, event, stop = Mock(), Mock(), Mock()
+        stop.wait.return_value = False
+        scope.line.side_effect = ['10', '11', '11', '12', '12', '13']
+        frames = [(i, {1: dict(raw=bytes([code])*128, yorg=0, yref=128, yinc=.1)})
+                  for i, code in [(11, 225), (12, 107), (13, 106)]]
+        with patch.object(live, 'poll_trigger', return_value='STOP'), \
+             patch.object(live, 'snapshot'), patch.object(live, 'parse_frame', side_effect=frames):
+            self.assertEqual(-2.2, live.tune_trigger(scope, stop, event, (0.0, 38)))
+        scope.checked.assert_called_with('TRIG:EDGE:LEV -2.2')
+        event.assert_called_once()
+
     def test_missing_trigger_reply_resynchronizes_after_late_reply(self):
         scope, event = Mock(), Mock()
         scope.line.side_effect = [TimeoutError(), 'STOP']

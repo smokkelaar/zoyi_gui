@@ -10,10 +10,14 @@ import queue
 import sys
 import threading
 import time
+import numpy as np
 import serial
-from capture_session import CP_CAPTURE_DEPTH, Scope, SETTINGS, save_frame, write_json, restore_settings, fast_cp_rate
+from capture_session import CP_CAPTURE_DEPTH, Scope, SETTINGS, parse_frame, save_frame, write_json, restore_settings, fast_cp_rate
 
 MAX_WORKER_LINE = 1024 * 1024
+# Offset from the measured low plateau in volts, pretrigger in percent.
+# Short records need both the beginning of the preamble and the last symbol.
+BEACON_TUNINGS = ((1.0, 20), (0.0, 38), (0.6, 25), (1.3, 20), (-0.2, 38))
 WORKER_TYPES = {'worker_ready', 'decode_start', 'beacon', 'link', 'protocol', 'error', 'worker_diagnostic'}
 
 
@@ -70,6 +74,7 @@ class DecoderQueue:
         self.decoder_dir, self.event = str(decoder_dir), event
         self.active_at = None
         self.pending = self.deferred = self.valid = self.headers = self.messages = 0
+        self.verified_frames = 0
         self.start()
     def start(self):
         import subprocess
@@ -125,6 +130,8 @@ class DecoderQueue:
                 result = value.get('result', {})
                 self.headers += bool(result.get('header_crc_ok'))
                 self.valid += bool(kind == 'beacon' and result.get('header_crc_ok') and result.get('payload_crc_ok') and result.get('payload_decoded'))
+                if result.get('header_crc_ok') and (result.get('payload_crc_ok') or result.get('status') == 'valid_control_header'):
+                    self.verified_frames += 1
             elif kind == 'protocol':
                 self.messages += 1
             self.event(kind, **value)
@@ -173,8 +180,8 @@ class LiveScope:
                    (f'CHAN{a.channel}:COUP',a.coupling),(f'CHAN{a.channel}:PROB',1),
                    (f'CHAN{a.channel}:SCAL',a.scale),(f'CHAN{a.channel}:OFFS',a.offset),
                    ('TRIG:EDGE:SOUR',f'CHAN{a.channel}'),('TRIG:MODE','PULS'),('TRIG:EDGE:SLOP','NEG'),
-                   ('TRIG:WHEN','LESS'),('TRIG:TIME:UPP','500ns'),('TRIG:EDGE:LEV',a.trigger_level),
-                   ('TRIG:EDGE:NREJ',0),('TRIG:POS',25),('ACQ:MDEP',a.depth),('TIM:SCAL','1e-6'),('ACQ:INT',1)]
+                   ('TRIG:WHEN','LESS'),('TRIG:TIME:UPP','500ns'),('TRIG:EDGE:LEV',a.trigger_level or 0),
+                   ('TRIG:EDGE:NREJ',0),('TRIG:POS',38),('ACQ:MDEP',a.depth),('TIM:SCAL','1e-6'),('ACQ:INT',1)]
         for key,value in changes:
             if self.original[key]=='NAN': raise ValueError('Cannot preserve '+key)
             self.modified.append(key)
@@ -227,6 +234,76 @@ def poll_trigger(scope, event):
     raise TimeoutError('Scope did not respond while recovering USB trigger status')
 
 
+def drain_previous_reader(port):
+    # Qt may close the port with the tail of a waveform still in flight.
+    # Wait for a quiet interval before sending this session's first query.
+    last_data = time.monotonic()
+    deadline = last_data + 2
+    while time.monotonic() - last_data < .15:
+        if port.in_waiting:
+            port.reset_input_buffer()
+            last_data = time.monotonic()
+        if time.monotonic() >= deadline:
+            raise TimeoutError('USB waveform stream did not become idle')
+        time.sleep(.015)
+
+
+def snapshot(scope, channel):
+    scope.send('WAV:SNAP')
+    scope.send(f'WAV:SOUR CHAN{channel}')
+    pre = scope.line('WAV:PRE?').split(',')
+    if len(pre) != 10:
+        raise ValueError('Invalid raw preamble')
+    scope.checked('WAV:STOP ' + str(int(pre[2])))
+    return scope.block('WAV:FRAM?')
+
+
+def low_plateau(channel):
+    # Average complete groups across both ADC lanes and several RF cycles.
+    # The lower quantile then selects the low PWM plateau despite the duty.
+    codes = np.frombuffer(channel['raw'], dtype=np.uint8)
+    groups = codes[:len(codes) // 64 * 64].reshape(-1, 64)
+    if not len(groups):
+        raise ValueError('Calibration record too short')
+    code = np.percentile(groups.mean(axis=1), 10)
+    return (code - channel['yorg'] - channel['yref']) * channel['yinc']
+
+
+def tune_trigger(scope, stop, event, tuning):
+    scope.checked('STOP')
+    levels = []
+    for delay in (.027, .043, .059):
+        before = scope.line('ACQ:FRAM?')
+        scope.checked('SING')
+        if stop.wait(delay):
+            return None
+        if poll_trigger(scope, event) != 'STOP':
+            try:
+                scope.checked('TFOR')
+            except RuntimeError:
+                if poll_trigger(scope, event) != 'STOP':
+                    raise
+        deadline = time.monotonic() + 4
+        while poll_trigger(scope, event) != 'STOP' or scope.line('ACQ:FRAM?') == before:
+            if stop.wait(.02):
+                return None
+            if time.monotonic() >= deadline:
+                raise TimeoutError('No fresh CH1 frame for trigger calibration')
+        sequence, channels = parse_frame(snapshot(scope, 1))
+        if str(sequence) == before or 1 not in channels:
+            raise ValueError('Stale or missing CH1 calibration waveform')
+        levels.append(low_plateau(channels[1]))
+    # A short record can contain just the high plateau. Use the lowest
+    # measured plateau, rounded to the empirically tested 0.1 V spacing.
+    offset, position = tuning
+    level = round(float(min(levels)) + offset, 1)
+    scope.checked(f'TRIG:POS {position}')
+    scope.checked(f'TRIG:EDGE:LEV {level}')
+    event('status', message=f'CH1 trigger calibrated to {level:g} V', trigger_level_v=level,
+          calibration_plateaus_v=levels, trigger_position_percent=position)
+    return level
+
+
 def listen_stop(stop):
     for line in sys.stdin:
         if line.strip().upper() == 'STOP':
@@ -245,11 +322,11 @@ def main():
     ap.add_argument('--scale',type=float,choices=(1,2,2.5,5,10),default=2.5)
     ap.add_argument('--offset',type=float,default=-4.25)
     ap.add_argument('--coupling',choices=('AC','DC'),default='AC')
-    ap.add_argument('--trigger-level',type=float,default=-5.2)
+    ap.add_argument('--trigger-level',type=float,help='Fixed volts; default measures the low CP plateau automatically')
     ap.add_argument('--seconds',type=float,default=0,help='Optional bounded session; 0 means until Stop')
     a=ap.parse_args()
     import math
-    if not all(math.isfinite(x) for x in (a.offset,a.trigger_level,a.seconds)) or a.seconds<0:
+    if not all(math.isfinite(x) for x in (a.offset,a.seconds)) or (a.trigger_level is not None and not math.isfinite(a.trigger_level)) or a.seconds<0:
         ap.error('settings must be finite and seconds nonnegative')
     if not a.decoder_dir.is_dir(): ap.error('receiver dependency directory missing')
     a.output.mkdir(parents=True,exist_ok=False)
@@ -266,21 +343,34 @@ def main():
     try:
         event('status',message='Opening scope and saving settings',path=str(a.output))
         port=serial.Serial(a.port,115200,timeout=3,write_timeout=3)
+        drain_previous_reader(port)
         scope=Scope(port);device=LiveScope(scope,a)
         identity=device.prepare()
         event('status',message=f'CH1 {device.sample_rate/1e6:g} MS/s - settling analogue input',identity=identity)
         stop.wait(2)
         scope.checked('STOP')
+        tuning_index = 0
+        if a.trigger_level is None and not stop.is_set():
+            tune_trigger(scope, stop, event, BEACON_TUNINGS[tuning_index])
         write_json(a.output/'applied-settings.json',dict(settings=scope.line('ACQ:SETT?'), status=scope.line('ACQ:STAT?')))
         decoder=DecoderQueue(a.decoder_dir,event)
+        verified = 0
+        next_tune = time.monotonic() + 8
         while not stop.is_set() and (not a.seconds or time.monotonic()-began<a.seconds):
             before=scope.line('ACQ:FRAM?');armed=time.monotonic()
             scope.checked('SING')
             health = CaptureHealth()
             last_status=0
+            retune = False
             while not stop.is_set():
                 decoder.poll()
                 if a.seconds and time.monotonic()-began>=a.seconds: stop.set();break
+                if decoder.verified_frames != verified:
+                    verified = decoder.verified_frames
+                    next_tune = time.monotonic() + 16
+                if a.trigger_level is None and time.monotonic() >= next_tune:
+                    retune = True
+                    break
                 state=poll_trigger(scope, event)
                 if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
                 if time.monotonic()-last_status>=1:
@@ -292,12 +382,13 @@ def main():
                     last_status=time.monotonic()
                 stop.wait(.02)
             if stop.is_set(): break
+            if retune:
+                tuning_index = (tuning_index + 1) % len(BEACON_TUNINGS)
+                tune_trigger(scope, stop, event, BEACON_TUNINGS[tuning_index])
+                next_tune = time.monotonic() + 8
+                continue
             completed=time.monotonic()
-            scope.send('WAV:SNAP');scope.send(f'WAV:SOUR CHAN{a.channel}')
-            pre=scope.line('WAV:PRE?').split(',')
-            if len(pre)!=10: raise ValueError('Invalid raw preamble')
-            scope.checked('WAV:STOP '+str(int(pre[2])))
-            started=time.monotonic();payload=scope.block('WAV:FRAM?');transfer=time.monotonic()-started
+            started=time.monotonic();payload=snapshot(scope,a.channel);transfer=time.monotonic()-started
             cap=scope.line('WAV:CAP?')
             error=scope.line('SYST:ERR?')
             if not error.startswith('0,'): raise RuntimeError(error)
