@@ -18,6 +18,8 @@ MAX_WORKER_LINE = 1024 * 1024
 # Offset from the measured low plateau in volts, pretrigger in percent.
 # Short records need both the beginning of the preamble and the last symbol.
 BEACON_TUNINGS = ((1.0, 20), (0.0, 38), (0.6, 25), (1.3, 20), (-0.2, 38))
+HIGH_TUNINGS = ((1.3, 20), (.9, 20), (1.6, 32), (.5, 25), (1.1, 38))
+PLATEAU_WAIT = .75
 WORKER_TYPES = {'worker_ready', 'decode_start', 'beacon', 'link', 'protocol', 'error', 'worker_diagnostic'}
 
 
@@ -59,7 +61,8 @@ def decoder_worker(decoder_dir):
         kind = 'beacon' if result.get('status') == 'valid_beacon' else 'link'
         write_json(Path(job['path']).with_suffix('.beacon.json' if kind == 'beacon' else '.link.json'), result)
         print(json.dumps(dict(type=kind, path=job['path'], sequence=job['sequence'],
-                         received_utc=job['received_utc'], result=result), allow_nan=False), flush=True)
+                         received_utc=job['received_utc'], trigger_plateau=job.get('trigger_plateau'),
+                         result=result), allow_nan=False), flush=True)
         for message in messages:
             print(json.dumps(dict(type='protocol', path=job['path'], sequence=job['sequence'],
                 received_utc=job['received_utc'], message=message), allow_nan=False), flush=True)
@@ -74,7 +77,7 @@ class DecoderQueue:
         self.decoder_dir, self.event = str(decoder_dir), event
         self.active_at = None
         self.pending = self.deferred = self.valid = self.headers = self.messages = 0
-        self.verified_frames = 0
+        self.last_verified = {}
         self.start()
     def start(self):
         import subprocess
@@ -131,7 +134,7 @@ class DecoderQueue:
                 self.headers += bool(result.get('header_crc_ok'))
                 self.valid += bool(kind == 'beacon' and result.get('header_crc_ok') and result.get('payload_crc_ok') and result.get('payload_decoded'))
                 if result.get('header_crc_ok') and (result.get('payload_crc_ok') or result.get('status') == 'valid_control_header'):
-                    self.verified_frames += 1
+                    self.last_verified[value.get('trigger_plateau')] = time.monotonic()
             elif kind == 'protocol':
                 self.messages += 1
             self.event(kind, **value)
@@ -258,18 +261,18 @@ def snapshot(scope, channel):
     return scope.block('WAV:FRAM?')
 
 
-def low_plateau(channel):
+def plateau_levels(channel):
     # Average complete groups across both ADC lanes and several RF cycles.
     # The lower quantile then selects the low PWM plateau despite the duty.
     codes = np.frombuffer(channel['raw'], dtype=np.uint8)
     groups = codes[:len(codes) // 64 * 64].reshape(-1, 64)
     if not len(groups):
         raise ValueError('Calibration record too short')
-    code = np.percentile(groups.mean(axis=1), 10)
-    return (code - channel['yorg'] - channel['yref']) * channel['yinc']
+    codes = np.percentile(groups.mean(axis=1), [10, 99])
+    return (codes - channel['yorg'] - channel['yref']) * channel['yinc']
 
 
-def tune_trigger(scope, stop, event, tuning):
+def measure_plateaus(scope, stop, event):
     scope.checked('STOP')
     levels = []
     for delay in (.027, .043, .059):
@@ -290,18 +293,52 @@ def tune_trigger(scope, stop, event, tuning):
             if time.monotonic() >= deadline:
                 raise TimeoutError('No fresh CH1 frame for trigger calibration')
         sequence, channels = parse_frame(snapshot(scope, 1))
-        if str(sequence) == before or 1 not in channels:
+        if str(sequence) != scope.line('ACQ:FRAM?') or str(sequence) == before or 1 not in channels:
             raise ValueError('Stale or missing CH1 calibration waveform')
-        levels.append(low_plateau(channels[1]))
-    # A short record can contain just the high plateau. Use the lowest
-    # measured plateau, rounded to the empirically tested 0.1 V spacing.
-    offset, position = tuning
-    level = round(float(min(levels)) + offset, 1)
-    scope.checked(f'TRIG:POS {position}')
-    scope.checked(f'TRIG:EDGE:LEV {level}')
-    event('status', message=f'CH1 trigger calibrated to {level:g} V', trigger_level_v=level,
-          calibration_plateaus_v=levels, trigger_position_percent=position)
-    return level
+        channel = channels[1]
+        levels.append(plateau_levels(channel))
+    low, high = float(min(v[0] for v in levels)), float(max(v[1] for v in levels))
+    plateaus = {'low': low}
+    if high - low > max(2, 12 * channel['yinc']):
+        plateaus['high'] = high
+    zero = channel['yorg'] + channel['yref']
+    limits = ((1-zero)*channel['yinc'], (254-zero)*channel['yinc'])
+    event('status', message='CH1 calibrated: ' + ', '.join(f'{k} {v:.1f} V' for k,v in plateaus.items()),
+          calibration_plateaus_v=plateaus)
+    return plateaus, limits
+
+
+def trigger_settings(plateau, calibration, index):
+    levels, (minimum, maximum) = calibration
+    tunings = HIGH_TUNINGS if plateau == 'high' else BEACON_TUNINGS
+    offset, position = tunings[index % len(tunings)]
+    level = min(maximum, max(minimum, round(levels[plateau] + offset, 1)))
+    return ('POS' if plateau == 'high' else 'NEG'), level, position
+
+
+def set_trigger_voltage(scope, requested, bounds):
+    level = min(bounds[1], max(bounds[0], requested))
+    try:
+        scope.checked(f'TRIG:EDGE:LEV {level:g}')
+    except RuntimeError as exc:
+        if ': -222,' not in str(exc):
+            raise
+        # The comparator and the exported interleaved record can have
+        # different rails. Find the nearest accepted setting within one code.
+        good, bad = 0., level
+        scope.checked('TRIG:EDGE:LEV 0')
+        while abs(bad - good) > .05:
+            mid = (bad + good) / 2
+            try:
+                scope.checked(f'TRIG:EDGE:LEV {mid:g}')
+                good = mid
+            except RuntimeError as inner:
+                if ': -222,' not in str(inner):
+                    raise
+                bad = mid
+        bounds[int(level > 0)] = good
+        scope.checked(f'TRIG:EDGE:LEV {good:g}')
+    return float(scope.line('TRIG:EDGE:LEV?'))
 
 
 def listen_stop(stop):
@@ -349,44 +386,80 @@ def main():
         event('status',message=f'CH1 {device.sample_rate/1e6:g} MS/s - settling analogue input',identity=identity)
         stop.wait(2)
         scope.checked('STOP')
-        tuning_index = 0
-        if a.trigger_level is None and not stop.is_set():
-            tune_trigger(scope, stop, event, BEACON_TUNINGS[tuning_index])
-        write_json(a.output/'applied-settings.json',dict(settings=scope.line('ACQ:SETT?'), status=scope.line('ACQ:STAT?')))
         decoder=DecoderQueue(a.decoder_dir,event)
-        verified = 0
-        next_tune = time.monotonic() + 8
+        automatic = a.trigger_level is None
+        indices = {'low': 0, 'high': 0}
+        plateau = 'low'
+        calibration = None
+        next_check = 0
+        applied = None
+        first_arm = True
+        health = CaptureHealth()
+        bounds = [float('-inf'), float('inf')]
+        use_history = {'low': False, 'high': False}
         while not stop.is_set() and (not a.seconds or time.monotonic()-began<a.seconds):
+            decoder.poll()
+            now = time.monotonic()
+            if automatic and now >= next_check:
+                stale = [p for p in indices if now - decoder.last_verified.get(p, float('-inf')) >= 16]
+                if calibration is None or stale:
+                    if calibration is not None:
+                        for p in stale:
+                            indices[p] += 1
+                    calibration = measure_plateaus(scope, stop, event)
+                    if calibration is None:
+                        break
+                next_check = time.monotonic() + 16
+            if automatic:
+                if plateau not in calibration[0]:
+                    plateau = 'low'
+                slope, level, position = trigger_settings(plateau, calibration, indices[plateau])
+                if use_history[plateau]:
+                    position = 78
+                if (slope, level, position) != applied:
+                    scope.checked(f'TRIG:EDGE:SLOP {slope}')
+                    actual_level = set_trigger_voltage(scope, level, bounds)
+                    scope.checked(f'TRIG:POS {position}')
+                    applied = (slope, level, position)
+                level = actual_level
+            else:
+                slope, level, position = 'NEG', a.trigger_level, 38
+            if first_arm:
+                write_json(a.output/'applied-settings.json',dict(settings=scope.line('ACQ:SETT?'), status=scope.line('ACQ:STAT?')))
+                first_arm = False
+            trigger = dict(trigger_plateau=plateau, trigger_level_v=level,
+                           trigger_slope=slope, trigger_position_percent=position)
             before=scope.line('ACQ:FRAM?');armed=time.monotonic()
             scope.checked('SING')
-            health = CaptureHealth()
             last_status=0
-            retune = False
+            ready = False
             while not stop.is_set():
                 decoder.poll()
                 if a.seconds and time.monotonic()-began>=a.seconds: stop.set();break
-                if decoder.verified_frames != verified:
-                    verified = decoder.verified_frames
-                    next_tune = time.monotonic() + 16
-                if a.trigger_level is None and time.monotonic() >= next_tune:
-                    retune = True
-                    break
                 state=poll_trigger(scope, event)
-                if state=='STOP' and scope.line('ACQ:FRAM?')!=before: break
+                if state=='STOP' and scope.line('ACQ:FRAM?')!=before:
+                    ready = True
+                    break
+                if automatic and (time.monotonic() >= next_check or
+                                  ('high' in calibration[0] and time.monotonic()-armed >= PLATEAU_WAIT)):
+                    break
                 if time.monotonic()-last_status>=1:
                     progress = scope.line('ACQ:PROG?')
                     fault = health.observe(progress)
-                    message = fault or f'CH1 {device.sample_rate/1e6:g} MS/s - waiting for negative pulse'
+                    message = fault or f'CH1 {device.sample_rate/1e6:g} MS/s - {plateau} plateau, {slope} pulse at {level:g} V'
                     event('status',message=message,capture_progress=progress,captured=count,queued=decoder.pending,
-                          deferred=decoder.deferred,valid_beacons=decoder.valid,protocol_messages=decoder.messages)
+                          deferred=decoder.deferred,valid_beacons=decoder.valid,protocol_messages=decoder.messages,**trigger)
                     last_status=time.monotonic()
                 stop.wait(.02)
             if stop.is_set(): break
-            if retune:
-                tuning_index = (tuning_index + 1) % len(BEACON_TUNINGS)
-                tune_trigger(scope, stop, event, BEACON_TUNINGS[tuning_index])
-                next_tune = time.monotonic() + 8
+            if automatic:
+                use_history[plateau] = not use_history[plateau]
+                if 'high' in calibration[0]:
+                    plateau = 'high' if plateau == 'low' else 'low'
+            if not ready:
+                scope.checked('STOP')
                 continue
+            health = CaptureHealth()
             completed=time.monotonic()
             started=time.monotonic();payload=snapshot(scope,a.channel);transfer=time.monotonic()-started
             cap=scope.line('WAV:CAP?')
@@ -394,13 +467,13 @@ def main():
             if not error.startswith('0,'): raise RuntimeError(error)
             count+=1
             metadata=save_frame(a.output,count,payload,dict(armed_elapsed_s=armed-began,waiting_s=completed-armed,
-                transfer_s=transfer,capture_metadata_csv=cap,forced_by_collector=False,trigger_proven=False),a.channel)
+                transfer_s=transfer,capture_metadata_csv=cap,forced_by_collector=False,trigger_proven=False,**trigger),a.channel)
             path=a.output/f"{count:04d}_seq{metadata['sequence']}.f32"
             queued=decoder.submit(dict(path=str(path),sequence=metadata['sequence'],
-                received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz'],channel=a.channel))
+                received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz'],channel=a.channel,**trigger))
             event('capture',path=str(path),sequence=metadata['sequence'],received_utc=metadata['received_utc'],
                   sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
-                  queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred)
+                  queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred,**trigger)
             decoder.poll()
     except (Exception,KeyboardInterrupt) as exc:
         failed=True

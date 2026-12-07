@@ -72,25 +72,58 @@ class CaptureHealthTests(unittest.TestCase):
             live.drain_previous_reader(port)
         port.reset_input_buffer.assert_called_once_with()
 
-    def test_low_plateau_is_independent_of_pwm_duty_and_lane_offset(self):
+    def test_both_plateaus_are_independent_of_pwm_duty_and_lane_offset(self):
         for duty in (.05, .266, .75):
             low = [100, 108] * 32
             high = [200, 208] * 32
             raw = bytes(low * (100 - int(duty * 100)) + high * int(duty * 100))
             channel = dict(raw=raw, yorg=0, yref=128, yinc=.1)
-            self.assertAlmostEqual(-2.4, live.low_plateau(channel))
+            lower, upper = live.plateau_levels(channel)
+            self.assertAlmostEqual(-2.4, lower)
+            self.assertAlmostEqual(7.6, upper)
 
     def test_calibration_uses_fresh_frames_and_skips_high_only_window(self):
         scope, event, stop = Mock(), Mock(), Mock()
         stop.wait.return_value = False
-        scope.line.side_effect = ['10', '11', '11', '12', '12', '13']
+        scope.line.side_effect = ['10', '11', '11', '11', '12', '12', '12', '13', '13']
         frames = [(i, {1: dict(raw=bytes([code])*128, yorg=0, yref=128, yinc=.1)})
                   for i, code in [(11, 225), (12, 107), (13, 106)]]
         with patch.object(live, 'poll_trigger', return_value='STOP'), \
              patch.object(live, 'snapshot'), patch.object(live, 'parse_frame', side_effect=frames):
-            self.assertEqual(-2.2, live.tune_trigger(scope, stop, event, (0.0, 38)))
-        scope.checked.assert_called_with('TRIG:EDGE:LEV -2.2')
+            calibration = live.measure_plateaus(scope, stop, event)
+            self.assertAlmostEqual(-2.2, calibration[0]['low'])
+            self.assertAlmostEqual(9.7, calibration[0]['high'])
+            self.assertEqual(('NEG', -2.2, 38), live.trigger_settings('low', calibration, 1))
+            self.assertEqual(('POS', 11.0, 20), live.trigger_settings('high', calibration, 0))
         event.assert_called_once()
+
+    def test_flat_input_has_one_profile_and_high_trigger_stays_in_range(self):
+        scope, event, stop = Mock(), Mock(), Mock()
+        stop.wait.return_value = False
+        scope.line.side_effect = ['10','11','11','11','12','12','12','13','13']
+        ch = dict(raw=bytes([100])*128, yorg=0, yref=128, yinc=.1)
+        with patch.object(live, 'poll_trigger', return_value='STOP'), \
+             patch.object(live, 'snapshot'), patch.object(live, 'parse_frame', side_effect=[(i,{1:ch}) for i in (11,12,13)]):
+            self.assertEqual({'low'}, set(live.measure_plateaus(scope, stop, event)[0]))
+        self.assertEqual(('POS', 12.6, 20), live.trigger_settings('high', ({'high':12.5}, (-12.7,12.6)), 0))
+
+    def test_comparator_limit_is_cached_and_other_errors_propagate(self):
+        scope = Mock()
+        def accept(command):
+            level = float(command.split()[-1])
+            if level > 15.5:
+                raise RuntimeError(f'{command}: -222,"Data out of range"')
+            scope.line.return_value = str(level)
+        scope.checked.side_effect = accept
+        bounds = [float('-inf'), float('inf')]
+        v = live.set_trigger_voltage(scope, 19, bounds)
+        self.assertTrue(15.45 <= v <= 15.5)
+        scope.checked.reset_mock()
+        self.assertEqual(v, live.set_trigger_voltage(scope, 20, bounds))
+        scope.checked.assert_called_once()
+        scope.checked.side_effect = TimeoutError('USB')
+        with self.assertRaises(TimeoutError):
+            live.set_trigger_voltage(scope, 14, bounds)
 
     def test_missing_trigger_reply_resynchronizes_after_late_reply(self):
         scope, event = Mock(), Mock()

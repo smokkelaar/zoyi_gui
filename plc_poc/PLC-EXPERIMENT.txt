@@ -54,15 +54,20 @@ resultaat bruikbaar om later opnieuw te onderzoeken.
 
 Verbeterde live-instelling voor deze meetopstelling
 CH1, 1x, AC, 2.5 V/div, verticale offset -4.25 V; CH2 uit; interleave aan.
-De Windows-app meet het lage CP-plateau bij de start uit drie korte
-referentieopnamen. Deze tellen niet mee als ontvangen pakketten. Voor pulsen
-korter dan 500 ns probeert de app eerst een trigger 1 V boven het gemeten
-plateau met 20% voortrigger. Zonder bevestigd frame probeert hij ook andere
-drempels en voortriggerposities. Zo past zowel de preamble als het laatste
-symbool vaker in de opname. Een geldige header alleen houdt de zoekactie
-naar volledige beacons niet tegen. De gemeten niveaus, ingestelde drempel
-en voortrigger staan in events.jsonl. Met --trigger-level kan de gebruiker
-zelf een vaste drempel kiezen (38% voortrigger).
+De Windows-app meet beide CP-plateaus uit drie korte referentieopnamen.
+De Zoyi kan op CH1 één drempel tegelijk bewaken. Bij twee herkenbare niveaus
+wisselt de app na elke opname, of na circa 0,75 seconde zonder trigger,
+tussen korte negatieve pulsen rond het lage en positieve rond het hoge
+plateau (korter dan 500 ns). Per plateau wisselt ook de voortrigger: een
+kort stuk voorgeschiedenis voor een burst die net begint, of 78% voor een
+burst die al bezig is. Als de app één niveau ziet, zoekt hij daar naar
+negatieve pulsen en meet hij periodiek opnieuw. Bij uitblijven van een
+bevestigd frame varieert hij de drempel per plateau afzonderlijk.
+In events.jsonl en de opname-metadata staan trigger_plateau, trigger_slope,
+de teruggelezen drempel en de voortrigger. Het label beschrijft de gekozen
+trigger. Een volledig beacon vereist zowel een geldige header- als payload-CRC.
+De referentieopnamen en een afgebroken wachtperiode tellen niet als pakket.
+Met --trigger-level blijft de negatieve trigger vast ingesteld met 38% voortrigger.
 De live-app en de batchopname vragen standaard 128 Ki samples. Op de ZT703S
 zijn dat bij 200 MS/s 122880 bruikbare punten (614,4 microseconden). Bij
 512 Ki gaf de scope tijdens snelle opnamen herhaaldelijk Capture error.
