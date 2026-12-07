@@ -13,8 +13,7 @@ Windows gebruiken
    protocol-events.jsonl. Het bronbestand blijft ongewijzigd. PCAPNG wordt
    ondersteund met Section, Interface en Enhanced Packet Blocks. Gebruik
    Ethernet-captures; andere linktypes worden expliciet gemeld.
-5. Later met auto: verbind USB en kies Physical input CH2 voor jouw bestaande
-   meetopstelling. Klik Start live PLC / HLC voordat je de auto aansluit of
+5. Later met auto: verbind USB en sluit CP aan op CH1. Klik Start live PLC / HLC voordat je de auto aansluit of
    de laadpoging start. De app draagt de USB-verbinding exclusief over aan de
    ontvanger. Stop and restore herstelt de eerdere scope-instellingen.
 
@@ -61,8 +60,8 @@ Kwaliteit en beperkingen
   IPv6-fragmentreassemblage en gefragmenteerde HomePlug-MMEs zijn niet
   geimplementeerd; er worden geen willekeurige velden aan toegekend.
 
-De scope maakt korte opnamen met onderbrekingen voor USB-overdracht. Er wordt
-een buffer van 512 Ki samples aangevraagd, CH1 wordt bij CH2-ontvangst uitgezet.
+De scope maakt korte opnamen op CH1. De live-ontvanger vraagt 128 Ki samples
+aan en gebruikt de twee ADC-kanalen samen voor de hogere samplefrequentie.
 De werkelijke samplefrequentie en bufferlengte worden per opname bewaard.
 Langere opnamen helpen bij langere SOF-berichten maar vergroten de overdrachtstijd.
 De decoder verwerkt een gevonden burst per opname; meerdere bursts in dezelfde
@@ -101,15 +100,21 @@ https://docbox.etsi.org/Reference/homeplug_av11/homeplug_av11_specification_fina
 EXI-codec: https://github.com/EVerest/libcbv2g
 
 Gebufferde live-opname
-Bij firmware met RAWBUF bewaart de scope 殚n volledige CH1-opname van maximaal
-131072 samples in RAM. De Windows-app zet de volgende trigger klaar v篌r hij
+Bij firmware met RAWBUF bewaart de scope 茅茅n volledige CH1-opname van maximaal
+131072 samples in RAM. De Windows-app zet de volgende trigger klaar v贸贸r hij
 de vorige opname via USB leest. De hoge en lage CP-plateaus blijven afwisselen.
-De scope houdt de tweede opname vast tot de pc verder kan. Tijdens kopi雛en,
+De scope houdt de tweede opname vast tot de pc verder kan. Tijdens kopi毛ren,
 het wisselen van trigger en kalibratie blijft er tijd tussen de opnamen.
 Ook als beide buffers vol zijn kunnen er bursts verloren gaan.
 
 Per opname bevat het JSON-bestand buffered, overlap_armed en transfer_s. De app
-controleert volgnummer en samplegegevens v篌r het decoderen. Bij Stop leest
+controleert volgnummer en samplegegevens v贸贸r het decoderen. Bij Stop leest
 hij de laatste gebufferde opname uit. Met oudere firmware of grotere opnamen
 gebruikt de app de gewone overdracht. Voor een vergelijking vanaf de
 opdrachtregel schakelt --no-buffer de overlap uit.
+
+Automatische verwerking op de pc
+Iedere opgeslagen opname komt in de wachtrij. De pc decodeert maximaal vier
+opnamen tegelijk en verwerkt de resultaten in opnamevolgorde. Bij Stop and
+restore geeft de app eerst de scope vrij. Finishing saved captures telt op
+de pc af tot alle resultaten op schijf staan. Laat de app daarvoor open.

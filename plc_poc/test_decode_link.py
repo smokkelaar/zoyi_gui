@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 import numpy as np
@@ -61,6 +62,19 @@ def result(blocks, fc=None, source='fixture'):
 
 
 class LinkTests(unittest.TestCase):
+    def test_turbo_matches_reference_on_noisy_blocks(self):
+        from turbo_fec import turbo_decode
+        from contextlib import redirect_stdout
+        import io
+        import numpy as np
+        with patch.object(sys, 'path', [str(DECODER), *sys.path]), redirect_stdout(io.StringIO()):
+            from hpgprx.HPAVrxphy import FECDecoder
+            rng = np.random.default_rng(42)
+            for size in (16, 136, 520):
+                info, parity = rng.normal(size=(2, size*8))
+                expected = FECDecoder().turboDecode(info, parity, size, 2)
+                np.testing.assert_array_equal(turbo_decode(info, parity, size, 2), expected)
+
     def test_public_slac_iq_to_ethernet_with_icv(self):
         path = DECODER / 'example-data/HPGP-EVCharge-SLAC-Marden2019_736_0.42945175.dat'
         decoded = decode_link(path, 75_000_000, DECODER)

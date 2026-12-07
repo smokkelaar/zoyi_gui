@@ -95,7 +95,7 @@ class BufferedCaptureTests(unittest.TestCase):
                 inst.sample_rate = 200e6
                 inst.prepare.return_value = 'OpenOSC'
                 stack.enter_context(patch.object(live, 'publish_event', return_value=True))
-                stack.enter_context(patch.object(live, 'DecoderQueue'))
+                stack.enter_context(patch.object(live, 'DecoderQueue')).return_value.errors = 0
                 scope = stack.enter_context(patch.object(live, 'Scope')).return_value
                 order = []
                 frames = iter(['10', '11', '11'])
@@ -127,6 +127,15 @@ class BufferedCaptureTests(unittest.TestCase):
 
 
 class CaptureHealthTests(unittest.TestCase):
+    def test_usb_owner_leaves_scipy_native_dlls_out_of_its_control_process(self):
+        # Windows Fortran standard-stream initialization can steal the GUI STOP pipe.
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, '-c', "import sys,live_session; "
+                        "from hlc_pipeline import HlcPipeline; HlcPipeline('dep'); "
+                        "assert 'scipy' not in sys.modules"],
+                       cwd=Path(live.__file__).parent, check=True, timeout=15)
+
     def test_waveform_tail_drains_before_identity_query(self):
         port = Mock(in_waiting=36)
         port.reset_input_buffer.side_effect = lambda: setattr(port, 'in_waiting', 0)
@@ -348,112 +357,75 @@ class EventOutputTests(unittest.TestCase):
             self.assertFalse(live.publish_event('status', log, message='Restoring settings'))
 
 
-class FakeProcess:
-    def __init__(self):
-        self.stdin, self.stdout, self.stderr = io.StringIO(), io.StringIO(), io.StringIO()
-        self.returncode = None
-    def poll(self): return self.returncode
-    def wait(self, timeout=None): self.returncode = 0; return 0
-
-
-class HeldThread:
-    instances = []
-    def __init__(self, target, args=(), **kwargs):
-        self.target, self.args = target, args
-        self.instances.append(self)
-    def start(self): pass
-    def run(self): self.target(*self.args)
-
-
 class DecoderQueueTests(unittest.TestCase):
     def setUp(self):
-        HeldThread.instances = []
-        self.processes, self.events = [], []
-        def popen(*args, **kwargs):
-            process = FakeProcess()
-            self.processes.append(process)
-            return process
-        self.patches = [patch('subprocess.Popen', side_effect=popen),
-                        patch.object(live.threading, 'Thread', HeldThread)]
-        for item in self.patches: item.start()
-        self.decoder = live.DecoderQueue('test-decoder', lambda kind, **data: self.events.append((kind, data)))
-    def tearDown(self):
-        self.decoder.close()
-        for item in reversed(self.patches): item.stop()
-    def job(self, sequence=1):
-        return dict(path='capture.f32', sequence=sequence, sample_rate_hz=100e6, received_utc='test')
+        from concurrent.futures import Future
+        from rf_pool import DecoderQueue
+        self.futures = []
+        self.events = []
+        pool = Mock()
+        def submit(function, args):
+            f = Future()
+            f.ready = f.done
+            f.get = f.result
+            self.futures.append(f)
+            return f
+        pool.apply_async.side_effect = submit
+        patcher = patch.object(DecoderQueue, 'new_pool', return_value=pool)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.pool = pool
+        self.temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.queue = DecoderQueue('receiver', lambda kind, **v:self.events.append((kind,v)), workers=2)
 
-    def test_bounded_queue_defers_without_sending_fifth_job(self):
-        for sequence in range(4): self.assertTrue(self.decoder.submit(self.job(sequence)))
-        self.assertFalse(self.decoder.submit(self.job(4)))
-        sent = [json.loads(line) for line in self.processes[0].stdin.getvalue().splitlines()]
-        self.assertEqual(list(range(4)), [job['sequence'] for job in sent])
-        self.assertEqual(4, self.decoder.pending)
-        self.assertEqual(1, self.decoder.deferred)
+    def push(self, n):
+        for i in range(n):
+            self.queue.submit(dict(path=str(Path(self.temp)/f'{i}.f32'), sequence=i,
+                                   received_utc='2026-12-07T10:00:00+00:00', sample_rate_hz=200e6))
 
-    def test_only_complete_crc_valid_result_increments_valid_count(self):
-        variants = [dict(header_crc_ok=True, payload_crc_ok=False, payload_decoded=False),
-                    dict(header_crc_ok=True, payload_crc_ok=True, payload_decoded=False),
-                    dict(header_crc_ok=True, payload_crc_ok=True, payload_decoded=True)]
-        for sequence, result in enumerate(variants):
-            self.decoder.submit(self.job(sequence))
-            self.decoder.results.put(dict(type='beacon', result=result, sequence=sequence))
-        self.decoder.poll()
-        self.assertEqual(3, self.decoder.headers)
-        self.assertEqual(1, self.decoder.valid)
-        self.assertEqual(0, self.decoder.pending)
+    def result(self, valid=True):
+        return dict(status='valid_beacon' if valid else 'no_valid_header', header_crc_ok=valid,
+                    payload_crc_ok=valid, payload_decoded=valid, beacon={} if valid else None)
 
-    def test_dead_worker_restarts_and_old_reader_cannot_inject_new_results(self):
-        old_results = self.decoder.results
-        old_reader = HeldThread.instances[0]
-        old_reader.args[0].write('{"type":"beacon","sequence":999,"result":{}}\n')
-        old_reader.args[0].seek(0)
-        self.decoder.submit(self.job())
-        self.processes[0].returncode = 1
-        self.decoder.poll()
-        self.assertEqual(2, len(self.processes))
-        self.assertEqual(0, self.decoder.pending)
-        self.assertEqual(1, self.decoder.deferred)
-        old_reader.run()  # A delayed reader completes after the replacement starts.
-        self.assertTrue(self.decoder.results.empty())
-        self.assertEqual(999, old_results.get_nowait()['sequence'])
-        self.assertTrue(any(kind == 'error' for kind, _ in self.events))
+    def test_out_of_order_rf_finishes_in_order_and_drains_overflow(self):
+        self.push(7)
+        self.queue.poll()
+        self.assertEqual(len(self.futures),4)
+        self.assertEqual(self.queue.deferred,3)
+        for f in reversed(self.futures[1:]): f.set_result(self.result())
+        self.queue.poll()
+        self.assertEqual(self.queue.processed,0)
+        self.futures[0].set_result(self.result(False))
+        self.queue.poll()
+        self.assertEqual(self.queue.processed,4)
+        for f in self.futures[4:]: f.set_result(self.result())
+        self.queue.close()
+        self.assertEqual(self.queue.pending,0)
+        self.assertEqual(self.queue.valid,6)
+        self.assertEqual([v['sequence'] for k,v in self.events if k in ('beacon','link')],list(range(7)))
+        self.assertEqual(len(list(Path(self.temp).glob('*.json'))),7)
+        self.pool.close.assert_called_once()
 
-    def test_worker_that_never_becomes_ready_is_restarted(self):
-        self.decoder.submit(self.job())
-        with patch.object(live.time, 'monotonic', return_value=self.decoder.start_at + 31):
-            self.decoder.poll()
-        self.assertEqual(2, len(self.processes))
-        self.assertEqual(1, self.decoder.deferred)
-        self.assertEqual(0, self.decoder.pending)
-        self.assertTrue(any(kind == 'error' for kind, _ in self.events))
+    def test_timeout_retries_in_order_then_moves_past_bad_file(self):
+        self.push(2)
+        with patch('rf_pool.time.monotonic',return_value=0): self.queue.poll()
+        with patch('rf_pool.time.monotonic',return_value=91): self.queue.poll()
+        with patch('rf_pool.time.monotonic',return_value=182): self.queue.poll()
+        self.assertEqual(self.queue.errors,1)
+        self.futures[-1].set_result(self.result())
+        self.queue.close()
+        self.assertEqual(self.queue.processed,2)
+        self.assertEqual(self.queue.valid,1)
+        self.assertEqual(self.pool.terminate.call_count,2)
 
-    def test_link_completes_capture_but_protocol_events_do_not_count_as_beacons(self):
-        self.decoder.submit(self.job())
-        self.decoder.results.put(dict(type='link',result=dict(header_crc_ok=True,payload_crc_ok=True,payload_decoded=True)))
-        for _ in range(3):self.decoder.results.put(dict(type='protocol',message=dict(protocol='SLAC')))
-        self.decoder.poll()
-        self.assertEqual(self.decoder.pending,0)
-        self.assertEqual(self.decoder.headers,1)
-        self.assertEqual(self.decoder.valid,0)
-        self.assertEqual(self.decoder.messages,3)
-
-    def test_malformed_worker_objects_are_rejected_and_restarted(self):
-        stream=self.processes[0].stdout
-        stream.write('[1,2,3]\n');stream.seek(0)
-        HeldThread.instances[0].run()
-        self.assertTrue(self.decoder.worker_fault.is_set())
-        self.decoder.poll()
-        self.assertEqual(len(self.processes),2)
-
-    def test_worker_lines_and_event_queue_are_bounded(self):
-        for output in ('x'*(live.MAX_WORKER_LINE+1),'{"type":"worker_ready"}\n'*129):
-            stream=self.processes[-1].stdout
-            stream.write(output);stream.seek(0)
-            HeldThread.instances[-2].run()
-            self.assertTrue(self.decoder.worker_fault.is_set())
-            self.assertLessEqual(self.decoder.results.qsize(),128)
-            self.decoder.poll()
+    def test_worker_exception_is_recorded_and_following_frame_is_processed(self):
+        self.push(2)
+        self.queue.poll()
+        self.futures[0].set_exception(ValueError('bad data'))
+        self.futures[1].set_result(self.result())
+        self.queue.close()
+        self.assertEqual((self.queue.errors,self.queue.valid),(1,1))
+        self.assertIn('bad data',(Path(self.temp)/'0.link.json').read_text())
 
 
 if __name__ == '__main__': unittest.main()

@@ -36,14 +36,15 @@ van voltooide decodes (.beacon.json), events.jsonl en de oorspronkelijke en
 toegepaste scope-instellingen. De ruwe samples worden niet door de decoder
 overschreven of gefilterd.
 
-De live-decoder heeft maximaal vier opdrachten tegelijk in behandeling,
-inclusief de actieve decode. Ook als die wachtrij vol is, wordt een ontvangen
-opname eerst opgeslagen. Saved for later betekent dat deze opname bewaard is
-maar niet automatisch is ontcijferd. Bij Stop kan resterend decodewerk worden
-overgeslagen zodat de app niet onbeperkt op die wachtrij wacht. De betreffende
-regels krijgen dan ook Saved for later. Een vastgelopen decoder wordt apart
-herstart; de ontvanger blijft zijn ruwe opnamen bewaren. Een decoderdeadline
-van 45 seconden sluit de USB-eigenaar tijdens het herstellen niet geforceerd af.
+De pc verwerkt opnamen parallel met maximaal vier RF-decoders. Elke opgeslagen
+opname komt automatisch aan de beurt. Queue telt alle resterende opnamen,
+inclusief de opnamen die nog op een decoder wachten. De app controleert
+CRC24 en CRC32 en bouwt protocolberichten op in ontvangstvolgorde.
+
+Met Stop and restore stopt CH1 met opnemen en krijgt de scope de vorige
+instellingen terug. De pc werkt de wachtrij meteen af. Finishing saved
+captures toont hoeveel er nog over zijn. Daarna verschijnt Live stopped.
+Resultaten staan naast elke opname in .beacon.json of .link.json.
 
 Een bewaarde opname opnieuw volledig onderzoeken, vanuit de applicatiemap:
 python plc_poc/decode_beacon.py --input "PAD/0001_seq123.f32" --sample-rate 100000000 --decoder-dir plc_poc/hpgp-emis-rx --highpass-hz 1800000 --json-output "PAD/0001_seq123.beacon.json"

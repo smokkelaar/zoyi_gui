@@ -32,10 +32,14 @@ class HlcPipeline:
         self.last_timestamp = None
 
     def process(self, job):
-        timestamp = capture_time(job)
-        self.last_timestamp = timestamp
         result = self.decode(job['path'], job['sample_rate_hz'], self.decoder_dir,
                              channel=job.get('channel', 2), highpass_hz=1_800_000)
+        return self.accept(job, result)
+
+    def accept(self, job, result):
+        """Apply stateless RF results in capture order to the shared protocol session."""
+        timestamp = capture_time(job)
+        self.last_timestamp = timestamp
         frames = self.link.accept(result)
         messages = []
         for frame in frames:

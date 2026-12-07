@@ -6,21 +6,19 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import queue
 import sys
 import threading
 import time
 import numpy as np
 import serial
+from rf_pool import DecoderQueue
 from capture_session import CP_CAPTURE_DEPTH, Scope, SETTINGS, parse_frame, save_frame, write_json, restore_settings, fast_cp_rate
 
-MAX_WORKER_LINE = 1024 * 1024
 # Offset from the measured low plateau in volts, pretrigger in percent.
 # Short records need both the beginning of the preamble and the last symbol.
 BEACON_TUNINGS = ((1.0, 20), (0.0, 38), (0.6, 25), (1.3, 20), (-0.2, 38))
 HIGH_TUNINGS = ((1.3, 20), (.9, 20), (1.6, 32), (.5, 25), (1.1, 38))
 PLATEAU_WAIT = .75
-WORKER_TYPES = {'worker_ready', 'decode_start', 'beacon', 'link', 'protocol', 'error', 'worker_diagnostic'}
 
 
 def emit(kind, **fields):
@@ -70,95 +68,6 @@ def decoder_worker(decoder_dir):
         for message in pipeline.flush():
             print(json.dumps(dict(type='protocol', path=last_job['path'], sequence=last_job['sequence'],
                 received_utc=last_job['received_utc'], message=message), allow_nan=False), flush=True)
-
-
-class DecoderQueue:
-    def __init__(self, decoder_dir, event=emit):
-        self.decoder_dir, self.event = str(decoder_dir), event
-        self.active_at = None
-        self.pending = self.deferred = self.valid = self.headers = self.messages = 0
-        self.last_verified = {}
-        self.start()
-    def start(self):
-        import subprocess
-        self.results = queue.Queue(maxsize=128)
-        self.worker_fault = threading.Event()
-        self.start_at = time.monotonic()
-        self.ready = False
-        self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-            '--decoder-worker', '--decoder-dir', self.decoder_dir], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        # A restarted worker must not receive late output from the old reader.
-        results = self.results
-        fault = self.worker_fault
-        def read_output(stream, errors=False):
-            while True:
-                try:
-                    line = stream.readline(MAX_WORKER_LINE + 1)
-                    if not line: return
-                    if len(line) > MAX_WORKER_LINE: raise ValueError('Worker line exceeds limit')
-                    value = json.loads(line) if not errors else dict(type='worker_diagnostic', message=line.strip())
-                    if not isinstance(value, dict) or value.get('type') not in WORKER_TYPES:
-                        raise ValueError('Invalid decoder event')
-                    if value['type'] in ('beacon', 'link') and not isinstance(value.get('result'), dict):
-                        raise ValueError('Invalid capture result')
-                    if value['type'] == 'protocol' and not isinstance(value.get('message'), dict):
-                        raise ValueError('Invalid protocol result')
-                    results.put_nowait(value)
-                except (ValueError, TypeError, OSError, queue.Full):
-                    fault.set()
-                    return
-        threading.Thread(target=read_output,args=(self.process.stdout,),daemon=True).start()
-        threading.Thread(target=read_output,args=(self.process.stderr,True),daemon=True).start()
-    def submit(self, job):
-        if self.pending >= 4 or self.process.poll() is not None:
-            self.deferred += 1
-            return False
-        self.process.stdin.write(json.dumps(job)+'\n');self.process.stdin.flush()
-        self.pending += 1
-        return True
-    def poll(self, check=True):
-        while True:
-            try: value = self.results.get_nowait()
-            except queue.Empty: break
-            kind = value.pop('type')
-            if kind == 'worker_ready':
-                self.ready = True
-                continue
-            if kind == 'decode_start': self.active_at = time.monotonic()
-            elif kind in ('beacon', 'link'):
-                self.pending = max(0, self.pending-1)
-                self.active_at = None
-                result = value.get('result', {})
-                self.headers += bool(result.get('header_crc_ok'))
-                self.valid += bool(kind == 'beacon' and result.get('header_crc_ok') and result.get('payload_crc_ok') and result.get('payload_decoded'))
-                if result.get('header_crc_ok') and (result.get('payload_crc_ok') or result.get('status') == 'valid_control_header'):
-                    self.last_verified[value.get('trigger_plateau')] = time.monotonic()
-            elif kind == 'protocol':
-                self.messages += 1
-            self.event(kind, **value)
-        timed_out = self.active_at and time.monotonic()-self.active_at > 45
-        startup_failed = not self.ready and time.monotonic()-self.start_at > 30
-        if check and (timed_out or startup_failed or self.worker_fault.is_set() or self.process.poll() is not None):
-            self.event('error', message='Decoder stopped, exceeded output limits or timed out; raw captures retained; restarting protocol session')
-            self.deferred += self.pending
-            self.pending = 0
-            self.close()
-            self.active_at = None
-            self.start()
-    def close(self):
-        import subprocess
-        if self.process.stdin and not self.process.stdin.closed: self.process.stdin.close()
-        try: self.process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
-            try: self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill();self.process.wait(timeout=2)
-        self.poll(check=False)
-        self.deferred += self.pending
-        self.pending = 0
 
 
 class LiveScope:
@@ -362,8 +271,10 @@ def set_trigger_voltage(scope, requested, bounds):
 def listen_stop(stop):
     for line in sys.stdin:
         if line.strip().upper() == 'STOP':
+            stop.reason = 'stop requested'
             stop.set()
             return
+    stop.reason = 'controller input closed'
     stop.set()  # Parent disappeared: release the instrument instead of running orphaned.
 
 
@@ -411,6 +322,7 @@ def main():
               sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
               buffered=evidence['buffered'], overlap_armed=evidence['overlap_armed'], transfer_s=evidence['transfer_s'],
               queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred,**trigger)
+        decoder.poll()  # Dispatch after the GUI has received the capture row.
         # A continuously triggered stream can skip the waiting-status branch entirely.
         now = time.monotonic()
         if now - last_capture_status >= 1:
@@ -537,7 +449,7 @@ def main():
         failed=True
         event('error',message=f'{type(exc).__name__}: {exc}')
     finally:
-        event('status',message='Stopping and restoring scope settings')
+        event('status',message='Stopping and restoring scope settings', reason=getattr(stop,'reason',None))
         if pending is not None:
             try: drain(False)
             except Exception as exc:
@@ -547,7 +459,15 @@ def main():
             except Exception as exc:
                 failed=True;event('error',message='Scope restore failed: '+str(exc))
         if port: port.close()
-        if decoder: decoder.close()
+        if decoder:
+            try:
+                decoder.close()
+                if decoder.errors:
+                    failed = True
+                    event('error', message=f'{decoder.errors} captures had a decoder error; raw files retained')
+            except Exception as exc:
+                failed = True
+                event('error', message=f'Could not finish saved captures: {exc}')
         event('stopped',restored=bool(device and device.restored),captured=count,path=str(a.output),failed=failed)
         log.close()
     return int(failed)

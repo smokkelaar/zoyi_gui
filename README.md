@@ -24,8 +24,9 @@ do not contain ISO 15118 application messages; those require recovered link
 payloads and the separate SLAC/SDP/TCP/V2GTP/EXI pipeline below.
 The latest 100 captures have receipt
 timestamps, verification results and inspectable details; all raw files remain
-in `Documents/Zoyi PLC PoC captures/live_*`, including captures deferred by the
-bounded decoder queue. Live monitoring needs PLC-CAP1 firmware with the
+in `Documents/Zoyi PLC PoC captures/live_*`, including captures waiting for an RF decoder. Up to four RF workers decode
+in parallel. MAC and protocol messages follow capture order. Stop releases the
+scope and drains the remaining queue before reconnecting. Live monitoring needs PLC-CAP1 firmware with the
 `CAPTURE` capability; scopes already running it do not need another firmware
 flash for this app update. Keep the `plc_poc` directory beside the executable
 and install its Python dependencies. The separate `packaging/START-PLC-OPNAME.cmd` remains available

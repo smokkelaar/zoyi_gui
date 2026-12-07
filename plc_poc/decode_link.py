@@ -20,9 +20,6 @@ import time
 import zlib
 
 import numpy as np
-from scipy.signal import butter, resample_poly, sosfiltfilt
-from decode_capture import CaptureSource, TARGET_RATE, MIN_HEADER_SAMPLES, json_value, load_capture
-from decode_beacon import accepted_payload as accepted_beacon
 
 
 class Rejected(ValueError):
@@ -56,7 +53,9 @@ def checked_header(header):
 
 
 def make_receiver(decoder_dir):
-    sys.path.insert(0, str(Path(decoder_dir).resolve()))
+    directory = str(Path(decoder_dir).resolve())
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
     if not hasattr(np, 'complex'):
         np.complex = complex
     from hpgprx.HPAVrxphy import HPAVRXPHY, Demodulator
@@ -141,10 +140,14 @@ def make_receiver(decoder_dir):
                 self.blocks.append(block)
             return self.blocks[0].rawbits
 
-    return Receiver(rxenv=CaptureEnv())
+    from turbo_fec import turbo_decode
+    receiver = Receiver(rxenv=CaptureEnv())
+    receiver.decoder.turboDecode = turbo_decode
+    return receiver
 
 
 def header_json(receiver):
+    from decode_capture import json_value
     header = receiver.accepted_header
     if header is None:
         return None
@@ -183,6 +186,8 @@ def physical_blocks(receiver):
 
 
 def attempt(path, samples, is_complex, decoder_dir, cpo):
+    from decode_capture import CaptureSource
+    from decode_beacon import accepted_payload as accepted_beacon
     result = dict(status='no_valid_header', header_crc_ok=False, payload_crc_ok=False,
                   payload_decoded=False, header=None, beacon=None, phy_blocks=[],
                   ethernet_frames=[], error=None)
@@ -222,6 +227,10 @@ def attempt(path, samples, is_complex, decoder_dir, cpo):
 
 def decode_link(path, sample_rate, decoder_dir, channel=1, fmt='auto', highpass_hz=0, payload_cpo='auto'):
     """Stateless RF decode; pass the result to one persistent LinkSession."""
+    # Windows numerical DLLs initialize native standard streams. Load them only
+    # in the RF workers, away from the USB owner and its GUI control pipe.
+    from scipy.signal import butter, resample_poly, sosfiltfilt
+    from decode_capture import TARGET_RATE, MIN_HEADER_SAMPLES, load_capture
     path = Path(path).resolve()
     started = time.perf_counter()
     result = dict(schema_version=2, input=str(path), input_sha256=None, status='invalid_input',

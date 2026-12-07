@@ -24,10 +24,10 @@ receiver state; neither retry relaxes either checksum. --payload-cpo tracking
 selects the original baseline and --payload-cpo preamble selects the alternate.
 JSON records decode_attempt_count, decode_attempts and the selected mode.
 
-live_session.py runs capture and a persistent decoder subprocess concurrently.
+live_session.py runs capture with up to four persistent RF workers.
 It emits JSONL, accepts STOP on stdin and restores the original scope settings.
-The queue is bounded to four jobs; all raw captures are saved even when work
-is deferred. See PLC-EXPERIMENT.txt for the Windows live panel, prerequisites,
+All captured files enter the queue. After Stop the USB port is released and
+the remaining files are processed in order. See PLC-EXPERIMENT.txt for the Windows live panel, prerequisites,
 tested acquisition settings, saved sessions and the measured comparisons.
 
 Full Beacon tests:
