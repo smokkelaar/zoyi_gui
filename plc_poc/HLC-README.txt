@@ -99,3 +99,17 @@ https://content.payda.krakow.pl/fileadmin/media/download/datasheets/powerline-co
 Beaconstruktuur: HomePlug AV 1.1, sectie 4.4.3, gedrukte pagina 148
 https://docbox.etsi.org/Reference/homeplug_av11/homeplug_av11_specification_final_public.pdf
 EXI-codec: https://github.com/EVerest/libcbv2g
+
+Gebufferde live-opname
+Bij firmware met RAWBUF bewaart de scope één volledige CH1-opname van maximaal
+131072 samples in RAM. De Windows-app zet de volgende trigger klaar vóór hij
+de vorige opname via USB leest. De hoge en lage CP-plateaus blijven afwisselen.
+De scope houdt de tweede opname vast tot de pc verder kan. Tijdens kopiëren,
+het wisselen van trigger en kalibratie blijft er tijd tussen de opnamen.
+Ook als beide buffers vol zijn kunnen er bursts verloren gaan.
+
+Per opname bevat het JSON-bestand buffered, overlap_armed en transfer_s. De app
+controleert volgnummer en samplegegevens vóór het decoderen. Bij Stop leest
+hij de laatste gebufferde opname uit. Met oudere firmware of grotere opnamen
+gebruikt de app de gewone overdracht. Voor een vergelijking vanaf de
+opdrachtregel schakelt --no-buffer de overlap uit.

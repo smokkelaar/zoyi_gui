@@ -261,6 +261,24 @@ def snapshot(scope, channel):
     return scope.block('WAV:FRAM?')
 
 
+def check_transfer(scope):
+    error = scope.line('SYST:ERR?')
+    if not error.startswith('0,'):
+        raise RuntimeError(error)
+
+
+def stage_capture(scope, evidence):
+    scope.send('WAV:SNAP')
+    cap = scope.line('WAV:CAP?')
+    sequence = scope.line('WAV:BUFF:SAVE?')
+    error = scope.line('SYST:ERR?')
+    if sequence == 'NAN' and error.startswith('-200,'):
+        return None  # The image viewer owns the staging RAM. The ADC still holds this frame.
+    if not error.startswith('0,') or not sequence.isdecimal() or cap.split(',')[1:2] != [sequence]:
+        raise RuntimeError(f'Could not stage matching frame ({sequence}, {cap}, {error})')
+    return dict(evidence, capture_metadata_csv=cap)
+
+
 def plateau_levels(channel):
     # Average complete groups across both ADC lanes and several RF cycles.
     # The lower quantile then selects the low PWM plateau despite the duty.
@@ -360,6 +378,7 @@ def main():
     ap.add_argument('--offset',type=float,default=-4.25)
     ap.add_argument('--coupling',choices=('AC','DC'),default='AC')
     ap.add_argument('--trigger-level',type=float,help='Fixed volts; default measures the low CP plateau automatically')
+    ap.add_argument('--no-buffer', action='store_true', help='Download before rearming (comparison mode)')
     ap.add_argument('--seconds',type=float,default=0,help='Optional bounded session; 0 means until Stop')
     a=ap.parse_args()
     import math
@@ -377,6 +396,30 @@ def main():
         if not publish_event(kind, log, **data):
             failed = True
             stop.set()
+    pending = None
+    def record(payload, evidence):
+        nonlocal count
+        trigger = {key: evidence[key] for key in ('trigger_plateau', 'trigger_level_v',
+                                                  'trigger_slope', 'trigger_position_percent')}
+        metadata=save_frame(a.output,count+1,payload,evidence,a.channel)
+        count+=1
+        path=a.output/f"{count:04d}_seq{metadata['sequence']}.f32"
+        queued=decoder.submit(dict(path=str(path),sequence=metadata['sequence'],
+            received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz'],channel=a.channel,**trigger))
+        event('capture',path=str(path),sequence=metadata['sequence'],received_utc=metadata['received_utc'],
+              sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
+              buffered=evidence['buffered'], overlap_armed=evidence['overlap_armed'], transfer_s=evidence['transfer_s'],
+              queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred,**trigger)
+    def drain(overlap):
+        nonlocal pending
+        if pending is None:
+            return
+        evidence, pending = pending, None
+        started = time.monotonic()
+        payload = scope.block('WAV:BUFF:DATA?')
+        evidence.update(transfer_s=time.monotonic()-started, buffered=True, overlap_armed=overlap)
+        check_transfer(scope)
+        record(payload, evidence)
     try:
         event('status',message='Opening scope and saving settings',path=str(a.output))
         port=serial.Serial(a.port,115200,timeout=3,write_timeout=3)
@@ -387,6 +430,12 @@ def main():
         stop.wait(2)
         scope.checked('STOP')
         decoder=DecoderQueue(a.decoder_dir,event)
+        buffered = not a.no_buffer and ';RAWBUF' in device.capabilities and a.depth <= 131072
+        if buffered:
+            scope.checked('WAV:BUFF:CLE')
+            scope.checked(f'WAV:STOP {a.depth}')
+        event('status', message='CH1 capture during USB transfer enabled' if buffered else
+              'CH1 sequential USB capture', buffered=buffered)
         automatic = a.trigger_level is None
         indices = {'low': 0, 'high': 0}
         plateau = 'low'
@@ -406,6 +455,7 @@ def main():
                     if calibration is not None:
                         for p in stale:
                             indices[p] += 1
+                    drain(False)
                     calibration = measure_plateaus(scope, stop, event)
                     if calibration is None:
                         break
@@ -431,6 +481,7 @@ def main():
                            trigger_slope=slope, trigger_position_percent=position)
             before=scope.line('ACQ:FRAM?');armed=time.monotonic()
             scope.checked('SING')
+            drain(True)
             last_status=0
             ready = False
             while not stop.is_set():
@@ -461,25 +512,28 @@ def main():
                 continue
             health = CaptureHealth()
             completed=time.monotonic()
-            started=time.monotonic();payload=snapshot(scope,a.channel);transfer=time.monotonic()-started
-            cap=scope.line('WAV:CAP?')
-            error=scope.line('SYST:ERR?')
-            if not error.startswith('0,'): raise RuntimeError(error)
-            count+=1
-            metadata=save_frame(a.output,count,payload,dict(armed_elapsed_s=armed-began,waiting_s=completed-armed,
-                transfer_s=transfer,capture_metadata_csv=cap,forced_by_collector=False,trigger_proven=False,**trigger),a.channel)
-            path=a.output/f"{count:04d}_seq{metadata['sequence']}.f32"
-            queued=decoder.submit(dict(path=str(path),sequence=metadata['sequence'],
-                received_utc=metadata['received_utc'],sample_rate_hz=metadata['sample_rate_hz'],channel=a.channel,**trigger))
-            event('capture',path=str(path),sequence=metadata['sequence'],received_utc=metadata['received_utc'],
-                  sample_rate_hz=metadata['sample_rate_hz'],samples=metadata['samples'],clipped_fraction=metadata['clipped_fraction'],
-                  queued=queued,captured=count,queue_depth=decoder.pending,deferred=decoder.deferred,**trigger)
+            evidence = dict(armed_elapsed_s=armed-began, waiting_s=completed-armed,
+                            forced_by_collector=False, trigger_proven=False, **trigger)
+            if buffered:
+                pending = stage_capture(scope, evidence)
+                if pending is not None:
+                    continue
+            started = time.monotonic()
+            payload = snapshot(scope, a.channel)
+            evidence.update(capture_metadata_csv=scope.line('WAV:CAP?'), buffered=False,
+                            overlap_armed=False, transfer_s=time.monotonic()-started)
+            check_transfer(scope)
+            record(payload, evidence)
             decoder.poll()
     except (Exception,KeyboardInterrupt) as exc:
         failed=True
         event('error',message=f'{type(exc).__name__}: {exc}')
     finally:
         event('status',message='Stopping and restoring scope settings')
+        if pending is not None:
+            try: drain(False)
+            except Exception as exc:
+                failed=True;event('error',message='Final buffered transfer failed: '+str(exc))
         if device:
             try: device.restore()
             except Exception as exc:

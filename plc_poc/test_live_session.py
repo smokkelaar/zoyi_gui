@@ -63,6 +63,69 @@ class FakeScope:
             raise TimeoutError('simulated lost acknowledgement after applying setting')
 
 
+class BufferedCaptureTests(unittest.TestCase):
+    def test_stage_identifies_busy_ram_and_rejects_stale_metadata(self):
+        scope = Mock()
+        cap = '1,123,1000,65536,200000000,1,1,0,120,1'
+        for seq, error, expected in [('123','0,OK',True), ('NAN','-200,busy',False)]:
+            scope.line.side_effect = [cap, seq, error]
+            frame = live.stage_capture(scope, {})
+            self.assertEqual(frame is not None, expected)
+            if frame:
+                self.assertEqual(frame['capture_metadata_csv'], cap)
+        for seq, error in [('122','0,OK'), ('NAN','-221,wrong mode')]:
+            scope.line.side_effect = [cap, seq, error]
+            with self.assertRaises(RuntimeError):
+                live.stage_capture(scope, {})
+
+    def test_pipeline_order_and_final_drain(self):
+        # Stop either after the next arm or immediately after staging the first capture.
+        from contextlib import ExitStack
+        for stop_at_stage, supports_buffer in ((False, True), (True, True), (False, False)):
+            with self.subTest(stop_at_stage=stop_at_stage, supports_buffer=supports_buffer), ExitStack() as stack:
+                root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                stop = threading.Event()
+                stack.enter_context(patch.object(live.threading, 'Event', return_value=stop))
+                stack.enter_context(patch.object(live.threading, 'Thread'))
+                stack.enter_context(patch.object(stop, 'wait', return_value=False))
+                stack.enter_context(patch.object(live, 'drain_previous_reader'))
+                stack.enter_context(patch.object(live.serial, 'Serial'))
+                inst = stack.enter_context(patch.object(live, 'LiveScope')).return_value
+                inst.capabilities = 'CAPTURE;RAWBUF' if supports_buffer else 'CAPTURE'
+                inst.sample_rate = 200e6
+                inst.prepare.return_value = 'OpenOSC'
+                stack.enter_context(patch.object(live, 'publish_event', return_value=True))
+                stack.enter_context(patch.object(live, 'DecoderQueue'))
+                scope = stack.enter_context(patch.object(live, 'Scope')).return_value
+                order = []
+                frames = iter(['10', '11', '11'])
+                def line(cmd):
+                    if cmd == 'ACQ:FRAM?': return next(frames)
+                    if cmd == 'TRIG:STAT?': return 'STOP'
+                    if cmd == 'WAV:CAP?': return '1,11,1000,65536,200000000,1,1,0,120,1'
+                    if cmd == 'WAV:BUFF:SAVE?':
+                        order.append('stage')
+                        if stop_at_stage: stop.set()
+                        return '11'
+                    return '0,OK'
+                scope.line.side_effect = line
+                scope.checked.side_effect = lambda cmd: order.append('arm') if cmd=='SING' else None
+                scope.block.side_effect = lambda cmd: order.append(cmd) or b'samples'
+                stack.enter_context(patch.object(live, 'snapshot', side_effect=lambda *a: order.append('direct') or b'samples'))
+                def save(folder, count, payload, evidence, channel):
+                    self.assertEqual(payload, b'samples')
+                    self.assertEqual(evidence['overlap_armed'], supports_buffer and not stop_at_stage)
+                    stop.set()
+                    return dict(sequence=11, received_utc='test', sample_rate_hz=200e6, samples=65536, clipped_fraction=0)
+                stack.enter_context(patch.object(live, 'save_frame', side_effect=save))
+                stack.enter_context(patch.object(live.sys, 'argv', ['live', '--port','test','--decoder-dir',
+                    str(root),'--output',str(root/'run'),'--trigger-level','0']))
+                self.assertEqual(live.main(), 0)
+                expected = ['arm', 'stage'] + ([] if stop_at_stage else ['arm']) + ['WAV:BUFF:DATA?']
+                self.assertEqual(order, expected if supports_buffer else ['arm','direct'])
+                inst.restore.assert_called_once()
+
+
 class CaptureHealthTests(unittest.TestCase):
     def test_waveform_tail_drains_before_identity_query(self):
         port = Mock(in_waiting=36)
